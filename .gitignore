@@ -1,3 +1,4 @@
 ogbar
 ogbar-*
 *.o
+build/

@@ -1,13 +1,15 @@
-// ogbar — a minimal Wayland status bar, CPU-rendered.
+// ogbar — a minimal Wayland status bar, CPU-rendered with Blend2D + microui.
 //
-// No SDL, EGL or GPU: we draw into a shared-memory buffer (wl_shm) and hand it to the
-// compositor. Text is rasterised with stb_truetype; everything else is
-// plain pixel loops. Fractional scaling uses wp_fractional_scale_v1 +
-// wp_viewporter, so text is sharp at 1.5x and so on.
+// - Wayland: odin-wayland + generated wlr-layer-shell, fractional-scale and
+//   cursor-shape bindings. Pixels live in double-buffered wl_shm buffers.
+// - UI: microui (vendor:microui) runs the immediate-mode widgets in *logical*
+//   pixels and handles hover and clicks from wl_pointer.
+// - Rendering: Blend2D draws microui's command list straight into the shm
+//   buffer (PRGB32 == wl_shm ARGB8888) with a scale transform, so shapes and
+//   shaped text are crisp at fractional scales.
 package ogbar
 
 import "base:runtime"
-import "core:c"
 import "core:fmt"
 import "core:math"
 import "core:os"
@@ -18,71 +20,89 @@ import "core:time"
 import "core:time/datetime"
 import "core:time/timezone"
 
-import stbtt "vendor:stb/truetype"
+import mu "vendor:microui"
 
+import bl "bindings/blend2d"
 import wl "deps/odin-wayland"
 import wp "deps/odin-wayland/wp"
 import wlr "protocols/wlr"
+import wpcs "protocols/wpcs"
 import wpfs "protocols/wpfs"
 
 BAR_HEIGHT :: 28 // logical px
-FONT_PX    :: 16 // logical px, before scaling
-FONT_PATH  :: "/usr/share/fonts/noto/NotoSansMono-Bold.ttf"
-PAD        :: 10
+FONT_SIZE  :: 13 // logical px
+FONT_PATH  :: "/usr/share/fonts/noto/NotoSans-Medium.ttf"
+PAD        :: 8
+RADIUS     :: 6 // button corner radius
 
-Color :: [4]u8 // r, g, b, a (straight alpha)
-BG     :: Color{0x1e, 0x1e, 0x2e, 0xe6}
-FG     :: Color{0xcd, 0xd6, 0xf4, 0xff}
-ACCENT :: Color{0x89, 0xb4, 0xfa, 0xff}
-WARN   :: Color{0xf3, 0x8b, 0xa8, 0xff}
+BG     :: mu.Color{0x1e, 0x1e, 0x2e, 0xe6}
+FG     :: mu.Color{0xcd, 0xd6, 0xf4, 0xff}
+DIM    :: mu.Color{0x93, 0x99, 0xb2, 0xff}
+ACCENT :: mu.Color{0x89, 0xb4, 0xfa, 0xff}
+WARN   :: mu.Color{0xf3, 0x8b, 0xa8, 0xff}
+
+BTN_LEFT   :: 0x110 // linux/input-event-codes.h
+BTN_RIGHT  :: 0x111
+BTN_MIDDLE :: 0x112
 
 // ---------------------------------------------------------------------------
 // State
 // ---------------------------------------------------------------------------
 
 Buffer :: struct {
-	wl_buf:  ^wl.buffer,
-	pixels:  []u32, // ARGB8888, premultiplied, mmapped memfd
-	w, h:    i32,
-	busy:    bool, // compositor still reading it
+	wl_buf: ^wl.buffer,
+	pixels: []u32, // ARGB8888 premultiplied, mmapped memfd
+	w, h:   i32,
+	busy:   bool,  // compositor still reading it
 }
 
-Glyph :: struct {
-	bitmap:     []u8,
-	w, h:       i32,
-	xoff, yoff: i32,
-	advance:    f32,
+Pointer_Event :: struct {
+	kind:   enum { Move, Down, Up },
+	x, y:   i32,
+	button: mu.Mouse,
 }
 
 State :: struct {
 	display:       ^wl.display,
 	compositor:    ^wl.compositor,
 	shm:           ^wl.shm,
+	seat:          ^wl.seat,
 	layer_shell:   ^wlr.layer_shell_v1,
 	viewporter:    ^wp.viewporter,
 	frac_mgr:      ^wpfs.fractional_scale_manager_v1,
+	cursor_mgr:    ^wpcs.cursor_shape_manager_v1,
 
 	surface:       ^wl.surface,
 	layer_surface: ^wlr.layer_surface_v1,
 	viewport:      ^wp.viewport,
 	frac:          ^wpfs.fractional_scale_v1,
+	pointer:       ^wl.pointer,
+	cursor_dev:    ^wpcs.cursor_shape_device_v1,
+	enter_serial:  u32,
+	cursor_shape:  wpcs.cursor_shape_device_v1_shape,
 
 	width, height: i32, // logical, from configure
 	scale120:      u32, // scale * 120, from preferred_scale
 	configured:    bool,
 	closed:        bool,
 	dirty:         bool,
+	settle:        bool, // one extra frame after input, so microui hover catches up
 
 	buffers:       [2]Buffer,
 
-	font:          stbtt.fontinfo,
-	font_data:     []u8,
-	font_scale:    f32, // stb scale factor for the current pixel size
-	ascent:        f32, // in pixels
-	descent:       f32,
-	glyph_px:      f32, // pixel size the cache was built for
-	glyphs:        map[rune]Glyph,
+	// pointer events collected between wl_pointer.frame events
+	mouse_x, mouse_y: i32,
+	pending:       [dynamic]Pointer_Event,
 
+	// microui + Blend2D
+	ui:            mu.Context,
+	face:          bl.Font_Face_Core,
+	font:          bl.Font_Core,
+	metrics:       bl.Font_Metrics,
+	gb:            bl.Glyph_Buffer_Core,
+
+	// app state
+	show_date:     bool,
 	tz:            ^datetime.TZ_Region,
 }
 
@@ -99,12 +119,19 @@ registry_global :: proc "c" (data: rawptr, reg: ^wl.registry, name: u32, iface: 
 		st.compositor = cast(^wl.compositor)wl.registry_bind(reg, name, &wl.compositor_interface, min(version, 4))
 	case wl.shm_interface.name:
 		st.shm = cast(^wl.shm)wl.registry_bind(reg, name, &wl.shm_interface, 1)
+	case wl.seat_interface.name:
+		if st.seat == nil {
+			// v5 is enough; every pointer event up to v5 has a handler below.
+			st.seat = cast(^wl.seat)wl.registry_bind(reg, name, &wl.seat_interface, min(version, 5))
+		}
 	case wlr.layer_shell_v1_interface.name:
 		st.layer_shell = cast(^wlr.layer_shell_v1)wl.registry_bind(reg, name, &wlr.layer_shell_v1_interface, min(version, 4))
 	case wp.viewporter_interface.name:
 		st.viewporter = cast(^wp.viewporter)wl.registry_bind(reg, name, &wp.viewporter_interface, 1)
 	case wpfs.fractional_scale_manager_v1_interface.name:
 		st.frac_mgr = cast(^wpfs.fractional_scale_manager_v1)wl.registry_bind(reg, name, &wpfs.fractional_scale_manager_v1_interface, 1)
+	case wpcs.cursor_shape_manager_v1_interface.name:
+		st.cursor_mgr = cast(^wpcs.cursor_shape_manager_v1)wl.registry_bind(reg, name, &wpcs.cursor_shape_manager_v1_interface, 1)
 	}
 }
 registry_global_remove :: proc "c" (data: rawptr, reg: ^wl.registry, name: u32) {}
@@ -145,6 +172,93 @@ buffer_release :: proc "c" (data: rawptr, b: ^wl.buffer) {
 }
 buffer_listener := wl.buffer_listener {
 	release = buffer_release,
+}
+
+// --- seat / pointer ---
+
+seat_capabilities :: proc "c" (data: rawptr, seat: ^wl.seat, caps: wl.seat_capability) {
+	has_pointer := i32(caps) & i32(wl.seat_capability.pointer) != 0
+	if has_pointer && st.pointer == nil {
+		st.pointer = wl.seat_get_pointer(seat)
+		wl.pointer_add_listener(st.pointer, &pointer_listener, nil)
+		if st.cursor_mgr != nil {
+			st.cursor_dev = wpcs.cursor_shape_manager_v1_get_pointer(st.cursor_mgr, st.pointer)
+		}
+	} else if !has_pointer && st.pointer != nil {
+		if st.cursor_dev != nil do wpcs.cursor_shape_device_v1_destroy(st.cursor_dev)
+		wl.pointer_release(st.pointer)
+		st.pointer, st.cursor_dev = nil, nil
+	}
+}
+seat_name :: proc "c" (data: rawptr, seat: ^wl.seat, name: cstring) {}
+seat_listener := wl.seat_listener {
+	capabilities = seat_capabilities,
+	name         = seat_name,
+}
+
+fixed_to_i32 :: proc "contextless" (f: wl.fixed_t) -> i32 {return i32(f) / 256}
+
+push_pointer :: proc "contextless" (ev: Pointer_Event) {
+	context = g_ctx
+	append(&st.pending, ev)
+}
+
+set_cursor :: proc "contextless" (shape: wpcs.cursor_shape_device_v1_shape) {
+	if st.cursor_dev == nil || st.enter_serial == 0 do return
+	wpcs.cursor_shape_device_v1_set_shape(st.cursor_dev, st.enter_serial, shape)
+	st.cursor_shape = shape
+}
+
+pointer_enter :: proc "c" (data: rawptr, p: ^wl.pointer, serial: u32, s: ^wl.surface, x, y: wl.fixed_t) {
+	st.enter_serial = serial
+	set_cursor(.default)
+	st.mouse_x, st.mouse_y = fixed_to_i32(x), fixed_to_i32(y)
+	push_pointer({kind = .Move, x = st.mouse_x, y = st.mouse_y})
+}
+pointer_leave :: proc "c" (data: rawptr, p: ^wl.pointer, serial: u32, s: ^wl.surface) {
+	st.enter_serial = 0
+	// park the mouse off-surface so nothing stays hovered
+	st.mouse_x, st.mouse_y = -1, -1
+	push_pointer({kind = .Move, x = -1, y = -1})
+}
+pointer_motion :: proc "c" (data: rawptr, p: ^wl.pointer, time: u32, x, y: wl.fixed_t) {
+	st.mouse_x, st.mouse_y = fixed_to_i32(x), fixed_to_i32(y)
+	push_pointer({kind = .Move, x = st.mouse_x, y = st.mouse_y})
+}
+pointer_button :: proc "c" (data: rawptr, p: ^wl.pointer, serial, time, button: u32, state: wl.pointer_button_state) {
+	btn: mu.Mouse
+	switch button {
+	case BTN_LEFT:   btn = .LEFT
+	case BTN_RIGHT:  btn = .RIGHT
+	case BTN_MIDDLE: btn = .MIDDLE
+	case:            return
+	}
+	kind: type_of(Pointer_Event{}.kind) = .Down if state == .pressed else .Up
+	push_pointer({kind = kind, x = st.mouse_x, y = st.mouse_y, button = btn})
+}
+pointer_frame :: proc "c" (data: rawptr, p: ^wl.pointer) {
+	if len(st.pending) > 0 do st.dirty = true
+}
+pointer_axis :: proc "c" (data: rawptr, p: ^wl.pointer, time: u32, axis: wl.pointer_axis, value: wl.fixed_t) {}
+pointer_axis_source :: proc "c" (data: rawptr, p: ^wl.pointer, src: wl.pointer_axis_source) {}
+pointer_axis_stop :: proc "c" (data: rawptr, p: ^wl.pointer, time: u32, axis: wl.pointer_axis) {}
+pointer_axis_discrete :: proc "c" (data: rawptr, p: ^wl.pointer, axis: wl.pointer_axis, discrete: i32) {}
+pointer_axis_value120 :: proc "c" (data: rawptr, p: ^wl.pointer, axis: wl.pointer_axis, v: i32) {}
+pointer_axis_relative_direction :: proc "c" (data: rawptr, p: ^wl.pointer, axis: wl.pointer_axis, d: wl.pointer_axis_relative_direction) {}
+pointer_warp :: proc "c" (data: rawptr, p: ^wl.pointer, x, y: wl.fixed_t) {}
+pointer_listener := wl.pointer_listener {
+	enter                   = pointer_enter,
+	leave                   = pointer_leave,
+	motion                  = pointer_motion,
+	button                  = pointer_button,
+	axis                    = pointer_axis,
+	frame                   = pointer_frame,
+	axis_source             = pointer_axis_source,
+	axis_stop               = pointer_axis_stop,
+	axis_discrete           = pointer_axis_discrete,
+	axis_value120           = pointer_axis_value120,
+	axis_relative_direction = pointer_axis_relative_direction,
+	warp                    = pointer_warp,
 }
 
 // ---------------------------------------------------------------------------
@@ -193,129 +307,37 @@ get_buffer :: proc(w, h: i32) -> ^Buffer {
 }
 
 // ---------------------------------------------------------------------------
-// Pixels
-// ---------------------------------------------------------------------------
-
-Canvas :: struct {
-	px:   []u32,
-	w, h: i32,
-}
-
-premul :: proc(col: Color) -> u32 {
-	a := u32(col.a)
-	r := u32(col.r) * a / 255
-	g := u32(col.g) * a / 255
-	b := u32(col.b) * a / 255
-	return a << 24 | r << 16 | g << 8 | b
-}
-
-fill_rect :: proc(cv: Canvas, x, y, w, h: i32, col: Color) {
-	p := premul(col)
-	x0, y0 := max(x, 0), max(y, 0)
-	x1, y1 := min(x + w, cv.w), min(y + h, cv.h)
-	for yy in y0 ..< y1 {
-		row := cv.px[yy * cv.w:]
-		for xx in x0 ..< x1 do row[xx] = p
-	}
-}
-
-// Blend `col` onto dst with coverage `cov` (0..255), premultiplied "over".
-blend :: #force_inline proc(dst: u32, col: Color, cov: u32) -> u32 {
-	sa := u32(col.a) * cov / 255
-	inv := 255 - sa
-	ch :: #force_inline proc(d, s, sa, inv: u32) -> u32 {return (s * sa + d * inv) / 255}
-	a := sa + ((dst >> 24) & 0xff) * inv / 255
-	r := ch((dst >> 16) & 0xff, u32(col.r), sa, inv)
-	g := ch((dst >> 8) & 0xff, u32(col.g), sa, inv)
-	b := ch(dst & 0xff, u32(col.b), sa, inv)
-	return a << 24 | r << 16 | g << 8 | b
-}
-
-// ---------------------------------------------------------------------------
-// Text (stb_truetype + glyph cache)
+// Fonts (Blend2D) — also microui's text_width / text_height callbacks
 // ---------------------------------------------------------------------------
 
 font_load :: proc() -> bool {
-	data, err := os.read_entire_file(FONT_PATH, context.allocator)
-	if err != nil {
-		fmt.eprintln("cannot read font:", FONT_PATH)
+	bl.font_face_init(&st.face)
+	if r := bl.font_face_create_from_file(&st.face, FONT_PATH, 0); r != bl.SUCCESS {
+		fmt.eprintfln("cannot load font %s (blend2d error %d)", FONT_PATH, r)
 		return false
 	}
-	st.font_data = data
-	if !stbtt.InitFont(&st.font, raw_data(data), 0) {
-		fmt.eprintln("stbtt_InitFont failed")
-		return false
-	}
+	bl.font_init(&st.font)
+	bl.font_create_from_face(&st.font, &st.face, FONT_SIZE)
+	bl.font_get_metrics(&st.font, &st.metrics)
+	bl.glyph_buffer_init(&st.gb)
 	return true
 }
 
-// (Re)build metrics for a pixel size; drops the glyph cache if it changed.
-font_set_px :: proc(px: f32) {
-	if px == st.glyph_px do return
-	for _, g in st.glyphs do delete(g.bitmap)
-	clear(&st.glyphs)
-	st.glyph_px = px
-	st.font_scale = stbtt.ScaleForPixelHeight(&st.font, px)
-	asc, desc, gap: c.int
-	stbtt.GetFontVMetrics(&st.font, &asc, &desc, &gap)
-	st.ascent = f32(asc) * st.font_scale
-	st.descent = f32(desc) * st.font_scale
+measure :: proc(s: string) -> f64 {
+	if len(s) == 0 do return 0
+	bl.glyph_buffer_set_text(&st.gb, raw_data(s), len(s), .UTF8)
+	bl.font_shape(&st.font, &st.gb)
+	tm: bl.Text_Metrics
+	bl.font_get_text_metrics(&st.font, &st.gb, &tm)
+	return tm.advance.x
 }
 
-glyph_get :: proc(r: rune) -> ^Glyph {
-	if g, ok := &st.glyphs[r]; ok do return g
-	g: Glyph
-	adv, lsb: c.int
-	stbtt.GetCodepointHMetrics(&st.font, r, &adv, &lsb)
-	g.advance = f32(adv) * st.font_scale
-	x0, y0, x1, y1: c.int
-	stbtt.GetCodepointBitmapBox(&st.font, r, st.font_scale, st.font_scale, &x0, &y0, &x1, &y1)
-	g.w, g.h, g.xoff, g.yoff = x1 - x0, y1 - y0, x0, y0
-	if g.w > 0 && g.h > 0 {
-		g.bitmap = make([]u8, g.w * g.h)
-		stbtt.MakeCodepointBitmap(&st.font, raw_data(g.bitmap), g.w, g.h, g.w, st.font_scale, st.font_scale, r)
-	}
-	st.glyphs[r] = g
-	return &st.glyphs[r]
+mu_text_width :: proc(font: mu.Font, s: string) -> i32 {
+	return i32(math.ceil(measure(s)))
 }
 
-text_width :: proc(s: string) -> f32 {
-	w: f32
-	prev: rune = -1
-	for r in s {
-		if prev >= 0 do w += f32(stbtt.GetCodepointKernAdvance(&st.font, prev, r)) * st.font_scale
-		w += glyph_get(r).advance
-		prev = r
-	}
-	return w
-}
-
-draw_text :: proc(cv: Canvas, s: string, x: f32, col: Color) {
-	// vertically centre the ascent..descent box
-	baseline := i32(math.round((f32(cv.h) - (st.ascent - st.descent)) / 2 + st.ascent))
-	pen := x
-	prev: rune = -1
-	for r in s {
-		if prev >= 0 do pen += f32(stbtt.GetCodepointKernAdvance(&st.font, prev, r)) * st.font_scale
-		g := glyph_get(r)
-		gx := i32(math.round(pen)) + g.xoff
-		gy := baseline + g.yoff
-		for row in 0 ..< g.h {
-			y := gy + row
-			if y < 0 || y >= cv.h do continue
-			src := g.bitmap[row * g.w:]
-			dst := cv.px[y * cv.w:]
-			for col_i in 0 ..< g.w {
-				xx := gx + col_i
-				if xx < 0 || xx >= cv.w do continue
-				cov := u32(src[col_i])
-				if cov == 0 do continue
-				dst[xx] = blend(dst[xx], col, cov)
-			}
-		}
-		pen += g.advance
-		prev = r
-	}
+mu_text_height :: proc(font: mu.Font) -> i32 {
+	return i32(math.ceil(st.metrics.ascent + st.metrics.descent))
 }
 
 // ---------------------------------------------------------------------------
@@ -332,9 +354,11 @@ clock_text :: proc() -> string {
 	now := time.now()
 	if st.tz != nil {
 		dt, _ := time.time_to_datetime(now)
-		local, _ := timezone.datetime_to_tz(dt, st.tz)
-		return fmt.tprintf("%04d-%02d-%02d  %02d:%02d:%02d",
-			local.year, local.month, local.day, local.hour, local.minute, local.second)
+		l, _ := timezone.datetime_to_tz(dt, st.tz)
+		if st.show_date {
+			return fmt.tprintf("%04d-%02d-%02d  %02d:%02d:%02d", l.year, l.month, l.day, l.hour, l.minute, l.second)
+		}
+		return fmt.tprintf("%02d:%02d:%02d", l.hour, l.minute, l.second)
 	}
 	h, m, s := time.clock_from_time(now)
 	return fmt.tprintf("%02d:%02d:%02d UTC", h, m, s)
@@ -373,59 +397,173 @@ battery_text :: proc() -> (string, int) {
 }
 
 // ---------------------------------------------------------------------------
-// Frame
+// UI (microui, logical pixels)
 // ---------------------------------------------------------------------------
+
+ui_init :: proc() {
+	mu.init(&st.ui)
+	st.ui.text_width = mu_text_width
+	st.ui.text_height = mu_text_height
+	s := &st.ui._style
+	s.padding = PAD
+	s.spacing = 4
+	s.colors[.TEXT]         = FG
+	s.colors[.BORDER]       = {} // no borders
+	s.colors[.WINDOW_BG]    = {}
+	s.colors[.BUTTON]       = {0, 0, 0, 0}
+	s.colors[.BUTTON_HOVER] = {0x45, 0x47, 0x5a, 0xff}
+	s.colors[.BUTTON_FOCUS] = {0x58, 0x5b, 0x70, 0xff}
+}
+
+// Label with its own colour at an absolute rect.
+label_at :: proc(ctx: ^mu.Context, r: mu.Rect, text: string, col: mu.Color, opt: mu.Options = {}) {
+	old := ctx.style.colors[.TEXT]
+	ctx.style.colors[.TEXT] = col
+	mu.layout_set_next(ctx, r, false)
+	mu.draw_control_text(ctx, text, mu.layout_next(ctx), .TEXT, opt)
+	ctx.style.colors[.TEXT] = old
+}
+
+// Button with its own text colour at an absolute rect.
+button_at :: proc(ctx: ^mu.Context, r: mu.Rect, text: string, col: mu.Color) -> bool {
+	old := ctx.style.colors[.TEXT]
+	ctx.style.colors[.TEXT] = col
+	mu.layout_set_next(ctx, r, false)
+	res := mu.button(ctx, text)
+	ctx.style.colors[.TEXT] = old
+	return .SUBMIT in res
+}
+
+ui_frame :: proc() {
+	ctx := &st.ui
+	for ev in st.pending {
+		switch ev.kind {
+		case .Move: mu.input_mouse_move(ctx, ev.x, ev.y)
+		case .Down: mu.input_mouse_down(ctx, ev.x, ev.y, ev.button)
+		case .Up:   mu.input_mouse_up(ctx, ev.x, ev.y, ev.button)
+		}
+	}
+	clear(&st.pending)
+
+	w, h := st.width, st.height
+	item_h := h - 6
+	y := (h - item_h) / 2
+
+	mu.begin(ctx)
+	if mu.begin_window(ctx, "bar", {0, 0, w, h}, {.NO_TITLE, .NO_RESIZE, .NO_SCROLL, .NO_CLOSE, .NO_FRAME}) {
+		// left
+		name := "ogbar"
+		bw := mu_text_width(nil, name) + PAD * 2
+		label_at(ctx, {PAD / 2, y, bw, item_h}, name, ACCENT)
+
+		// centre: clickable clock (toggles the date)
+		clock := clock_text()
+		cw := mu_text_width(nil, clock) + PAD * 2
+		if button_at(ctx, {(w - cw) / 2, y, cw, item_h}, clock, FG) {
+			st.show_date = !st.show_date
+			st.dirty = true
+		}
+
+		// right, laid out right-to-left
+		x := w - PAD / 2
+		right :: proc(ctx: ^mu.Context, x: ^i32, y, h: i32, text: string, col: mu.Color) {
+			if text == "" do return
+			tw := mu_text_width(nil, text) + PAD * 2
+			x^ -= tw
+			label_at(ctx, {x^, y, tw, h}, text, col)
+		}
+		bat, pct := battery_text()
+		right(ctx, &x, y, item_h, bat, WARN if pct < 20 else FG)
+		mem, used := mem_text()
+		right(ctx, &x, y, item_h, mem, WARN if used > 0.9 else FG)
+		right(ctx, &x, y, item_h, load_text(), DIM)
+
+		mu.end_window(ctx)
+	}
+	mu.end(ctx)
+
+	// pointer shape: hand over anything clickable
+	want: wpcs.cursor_shape_device_v1_shape = .pointer if ctx.hover_id != 0 else .default
+	if want != st.cursor_shape do set_cursor(want)
+}
+
+// ---------------------------------------------------------------------------
+// Render microui commands with Blend2D
+// ---------------------------------------------------------------------------
+
+to_rgba32 :: proc(c: mu.Color) -> u32 {return bl.rgba32(c.r, c.g, c.b, c.a)}
+
+render :: proc(b: ^Buffer, scale: f64) {
+	img: bl.Image_Core
+	bl.image_init_as_from_data(&img, b.w, b.h, .PRGB32, raw_data(b.pixels), int(b.w * 4), .RW, nil, nil)
+	defer bl.image_destroy(&img)
+
+	cci: bl.Context_Create_Info // zero = synchronous, single-threaded
+	ctx: bl.Context_Core
+	bl.context_init_as(&ctx, &img, &cci)
+	defer bl.context_destroy(&ctx)
+
+	// background: replace, don't blend (buffers are reused)
+	bl.context_set_comp_op(&ctx, .SRC_COPY)
+	bl.context_fill_all_rgba32(&ctx, to_rgba32(BG))
+	bl.context_set_comp_op(&ctx, .SRC_OVER)
+
+	// everything below is in logical pixels
+	sc := [2]f64{scale, scale}
+	bl.context_apply_transform_op(&ctx, .SCALE, &sc)
+
+	line := bl.Rect{0, f64(st.height) - 2, f64(st.width), 2}
+	bl.context_fill_rect_d_rgba32(&ctx, &line, to_rgba32(ACCENT))
+
+	pcm: ^mu.Command
+	for variant in mu.next_command_iterator(&st.ui, &pcm) {
+		switch cmd in variant {
+		case ^mu.Command_Clip:
+			bl.context_restore_clipping(&ctx)
+			r := bl.Rect{f64(cmd.rect.x), f64(cmd.rect.y), f64(cmd.rect.w), f64(cmd.rect.h)}
+			bl.context_clip_to_rect_d(&ctx, &r)
+		case ^mu.Command_Rect:
+			// With NO_FRAME and no borders, the only rects are button frames.
+			if cmd.color.a == 0 do continue
+			rr := bl.Round_Rect{f64(cmd.rect.x), f64(cmd.rect.y), f64(cmd.rect.w), f64(cmd.rect.h), RADIUS, RADIUS}
+			bl.context_fill_geometry_rgba32(&ctx, .ROUND_RECT, &rr, to_rgba32(cmd.color))
+		case ^mu.Command_Text:
+			origin := bl.Point{f64(cmd.pos.x), f64(cmd.pos.y) + f64(st.metrics.ascent)}
+			bl.context_fill_utf8_text_d_rgba32(&ctx, &origin, &st.font, raw_data(cmd.str), len(cmd.str), to_rgba32(cmd.color))
+		case ^mu.Command_Icon, ^mu.Command_Jump:
+		}
+	}
+	bl.context_end(&ctx)
+}
 
 // Draws and commits one frame. Returns false if no buffer was free
 // (we stay dirty and retry when the compositor releases one).
 draw :: proc() -> bool {
-	scale := f32(st.scale120) / 120
-	pw := i32(math.round(f32(st.width) * scale))
-	ph := i32(math.round(f32(st.height) * scale))
+	scale := f64(st.scale120) / 120
+	pw := i32(math.round(f64(st.width) * scale))
+	ph := i32(math.round(f64(st.height) * scale))
 	if pw <= 0 || ph <= 0 do return true
 
 	b := get_buffer(pw, ph)
 	if b == nil do return false
-	cv := Canvas{b.pixels, pw, ph}
 
-	font_set_px(math.round(FONT_PX * scale))
-	pad := PAD * scale
+	had_input := len(st.pending) > 0
+	ui_frame()
+	render(b, scale)
 
-	fill_rect(cv, 0, 0, pw, ph, BG)
-	line := i32(math.round(2 * scale))
-	fill_rect(cv, 0, ph - line, pw, line, ACCENT)
-
-	draw_text(cv, "ogbar", pad, ACCENT)
-
-	clock := clock_text()
-	draw_text(cv, clock, (f32(pw) - text_width(clock)) / 2, FG)
-
-	x := f32(pw) - pad
-	right_item :: proc(cv: Canvas, x: ^f32, s: string, col: Color, pad: f32) {
-		if s == "" do return
-		x^ -= text_width(s)
-		draw_text(cv, s, x^, col)
-		x^ -= pad * 2
-	}
-	bat, pct := battery_text()
-	right_item(cv, &x, bat, WARN if pct < 20 else FG, pad)
-	mem, used := mem_text()
-	right_item(cv, &x, mem, WARN if used > 0.9 else FG, pad)
-	right_item(cv, &x, load_text(), FG, pad)
-
-	// The buffer has pw x ph pixels; the viewport maps it onto the logical size.
-	if st.viewport != nil {
-		wp.viewport_set_destination(st.viewport, st.width, st.height)
-	}
+	if st.viewport != nil do wp.viewport_set_destination(st.viewport, st.width, st.height)
 	wl.surface_attach(st.surface, b.wl_buf, 0, 0)
 	wl.surface_damage_buffer(st.surface, 0, 0, pw, ph)
 	wl.surface_commit(st.surface)
 	b.busy = true
+
+	// microui resolves hover from the previous frame; draw once more after input.
+	if had_input do st.settle = true
 	return true
 }
 
 // ---------------------------------------------------------------------------
-// Setup
+// Setup + loop
 // ---------------------------------------------------------------------------
 
 init :: proc() -> bool {
@@ -443,13 +581,14 @@ init :: proc() -> bool {
 		fmt.eprintln("missing wl_compositor, wl_shm or zwlr_layer_shell_v1")
 		return false
 	}
+	if st.seat != nil do wl.seat_add_listener(st.seat, &seat_listener, nil)
 
 	if !font_load() do return false
+	ui_init()
 	st.tz, _ = timezone.region_load("local")
 
 	st.surface = wl.compositor_create_surface(st.compositor)
 
-	// Fractional scaling needs both protocols; without them we stay at 1x.
 	st.scale120 = 120
 	if st.viewporter != nil && st.frac_mgr != nil {
 		st.viewport = wp.viewporter_get_viewport(st.viewporter, st.surface)
@@ -465,7 +604,6 @@ init :: proc() -> bool {
 	wlr.layer_surface_v1_set_keyboard_interactivity(st.layer_surface, .none)
 	wlr.layer_surface_v1_add_listener(st.layer_surface, &layer_listener, nil)
 
-	// Initial empty commit -> configure (and usually preferred_scale).
 	wl.surface_commit(st.surface)
 	for !st.configured && !st.closed {
 		if wl.display_roundtrip(st.display) < 0 do return false
@@ -477,8 +615,7 @@ init :: proc() -> bool {
 make_second_timer :: proc() -> linux.Fd {
 	fd, err := linux.timerfd_create(.REALTIME, {.CLOEXEC, .NONBLOCK})
 	if err != nil do return -1
-	now := time.now()
-	ns := uint(time.to_unix_nanoseconds(now) % 1e9)
+	ns := uint(time.to_unix_nanoseconds(time.now()) % 1e9)
 	spec := linux.ITimer_Spec {
 		interval = {time_sec = 1},
 		value    = {time_nsec = 1e9 - ns},
@@ -495,8 +632,13 @@ main :: proc() {
 	wl_fd := linux.Fd(wl.display_get_fd(st.display))
 
 	for !st.closed {
+		if st.settle && !st.dirty {
+			st.settle = false
+			st.dirty = true
+		}
 		if st.dirty && st.configured {
-			if draw() do st.dirty = false
+			st.dirty = false
+			if !draw() do st.dirty = true
 		}
 		free_all(context.temp_allocator)
 
@@ -510,7 +652,11 @@ main :: proc() {
 			{fd = wl_fd, events = {.IN}},
 			{fd = timer, events = {.IN}},
 		}
-		_, perr := linux.poll(fds[:], -1)
+		// Don't block if a frame is pending and a buffer is free to draw it.
+		// If both buffers are busy, block: wl_buffer.release wakes us.
+		free_buf := !st.buffers[0].busy || !st.buffers[1].busy
+		timeout: i32 = 0 if (st.settle || st.dirty) && free_buf else -1
+		_, perr := linux.poll(fds[:], timeout)
 		if perr != nil && perr != .EINTR {
 			wl.display_cancel_read(st.display)
 			break
@@ -530,6 +676,9 @@ main :: proc() {
 		}
 	}
 
+	bl.glyph_buffer_destroy(&st.gb)
+	bl.font_destroy(&st.font)
+	bl.font_face_destroy(&st.face)
 	wlr.layer_surface_v1_destroy(st.layer_surface)
 	wl.surface_destroy(st.surface)
 	wl.display_disconnect(st.display)
