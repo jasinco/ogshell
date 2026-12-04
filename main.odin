@@ -1,12 +1,13 @@
-// ogbar — a minimal Wayland status bar, CPU-rendered with Blend2D + microui.
+// ogbar — a minimal Wayland status bar, CPU-rendered with ThorVG + microui.
 //
 // - Wayland: odin-wayland + generated wlr-layer-shell, fractional-scale and
 //   cursor-shape bindings. Pixels live in double-buffered wl_shm buffers.
 // - UI: microui (vendor:microui) runs the immediate-mode widgets in *logical*
 //   pixels and handles hover and clicks from wl_pointer.
-// - Rendering: Blend2D draws microui's command list straight into the shm
-//   buffer (PRGB32 == wl_shm ARGB8888) with a scale transform, so shapes and
-//   shaped text are crisp at fractional scales.
+// - Rendering: microui's command list is turned into a ThorVG scene (shapes,
+//   text, clip scenes) under a root scene scaled to the output, and ThorVG's
+//   software canvas rasterises it straight into the shm buffer (ARGB8888
+//   premultiplied == wl_shm ARGB8888), so it is crisp at fractional scales.
 package ogbar
 
 import "base:runtime"
@@ -22,7 +23,7 @@ import "core:time/timezone"
 
 import mu "vendor:microui"
 
-import bl "bindings/blend2d"
+import tvg "bindings/thorvg"
 import wl "deps/odin-wayland"
 import wp "deps/odin-wayland/wp"
 import wlr "protocols/wlr"
@@ -94,12 +95,11 @@ State :: struct {
 	mouse_x, mouse_y: i32,
 	pending:       [dynamic]Pointer_Event,
 
-	// microui + Blend2D
+	// microui + ThorVG
 	ui:            mu.Context,
-	face:          bl.Font_Face_Core,
-	font:          bl.Font_Core,
-	metrics:       bl.Font_Metrics,
-	gb:            bl.Glyph_Buffer_Core,
+	canvas:        tvg.Canvas,
+	measurer:      tvg.Paint,  // text object used only for measuring, never drawn
+	metrics:       tvg.Text_Metrics,
 
 	// app state
 	show_date:     bool,
@@ -307,29 +307,48 @@ get_buffer :: proc(w, h: i32) -> ^Buffer {
 }
 
 // ---------------------------------------------------------------------------
-// Fonts (Blend2D) — also microui's text_width / text_height callbacks
+// Fonts (ThorVG) — also microui's text_width / text_height callbacks
 // ---------------------------------------------------------------------------
 
+// ThorVG registers a loaded font under its file name without the extension.
+FONT_NAME :: "NotoSans-Medium"
+
+new_text :: proc(s: cstring) -> tvg.Paint {
+	t := tvg.text_new()
+	tvg.text_set_font(t, FONT_NAME)
+	tvg.text_set_size(t, tvg.px_to_pt(FONT_SIZE)) // sizes are in points
+	tvg.text_set_text(t, s)
+	return t
+}
+
 font_load :: proc() -> bool {
-	bl.font_face_init(&st.face)
-	if r := bl.font_face_create_from_file(&st.face, FONT_PATH, 0); r != bl.SUCCESS {
-		fmt.eprintfln("cannot load font %s (blend2d error %d)", FONT_PATH, r)
+	if r := tvg.font_load(FONT_PATH); r != .SUCCESS {
+		fmt.eprintfln("cannot load font %s (thorvg %v)", FONT_PATH, r)
 		return false
 	}
-	bl.font_init(&st.font)
-	bl.font_create_from_face(&st.font, &st.face, FONT_SIZE)
-	bl.font_get_metrics(&st.font, &st.metrics)
-	bl.glyph_buffer_init(&st.gb)
+	st.measurer = new_text("")
+	if r := tvg.text_get_text_metrics(st.measurer, &st.metrics); r != .SUCCESS {
+		fmt.eprintfln("font %q not usable (thorvg %v)", FONT_NAME, r)
+		return false
+	}
 	return true
 }
 
-measure :: proc(s: string) -> f64 {
+// Sum of glyph advances (logical px). ThorVG has no kerning/shaping API to
+// query, and this matches how it lays the text out.
+measure :: proc(s: string) -> f32 {
 	if len(s) == 0 do return 0
-	bl.glyph_buffer_set_text(&st.gb, raw_data(s), len(s), .UTF8)
-	bl.font_shape(&st.font, &st.gb)
-	tm: bl.Text_Metrics
-	bl.font_get_text_metrics(&st.font, &st.gb, &tm)
-	return tm.advance.x
+	cs := strings.clone_to_cstring(s, context.temp_allocator)
+	w: f32
+	ch := cs
+	for (cast([^]u8)ch)[0] != 0 {
+		gm: tvg.Glyph_Metrics
+		next: cstring
+		if tvg.text_get_glyph_metrics(st.measurer, ch, &gm, &next) != .SUCCESS || next == nil do break
+		w += gm.advance
+		ch = next
+	}
+	return w
 }
 
 mu_text_width :: proc(font: mu.Font, s: string) -> i32 {
@@ -337,7 +356,7 @@ mu_text_width :: proc(font: mu.Font, s: string) -> i32 {
 }
 
 mu_text_height :: proc(font: mu.Font) -> i32 {
-	return i32(math.ceil(st.metrics.ascent + st.metrics.descent))
+	return i32(math.ceil(st.metrics.ascent - st.metrics.descent)) // descent is negative
 }
 
 // ---------------------------------------------------------------------------
@@ -488,60 +507,67 @@ ui_frame :: proc() {
 }
 
 // ---------------------------------------------------------------------------
-// Render microui commands with Blend2D
+// Render microui commands with ThorVG
 // ---------------------------------------------------------------------------
 
-to_rgba32 :: proc(c: mu.Color) -> u32 {return bl.rgba32(c.r, c.g, c.b, c.a)}
+rect_shape :: proc(x, y, w, h, r: f32, col: mu.Color) -> tvg.Paint {
+	sh := tvg.shape_new()
+	tvg.shape_append_rect(sh, x, y, w, h, r, r, true)
+	tvg.shape_set_fill_color(sh, col.r, col.g, col.b, col.a)
+	return sh
+}
 
-render :: proc(b: ^Buffer, scale: f64) {
-	img: bl.Image_Core
-	bl.image_init_as_from_data(&img, b.w, b.h, .PRGB32, raw_data(b.pixels), int(b.w * 4), .RW, nil, nil)
-	defer bl.image_destroy(&img)
+render :: proc(b: ^Buffer, scale: f32) {
+	c := st.canvas
+	tvg.canvas_remove(c, nil) // drop last frame's paints
+	tvg.swcanvas_set_target(c, raw_data(b.pixels), u32(b.w), u32(b.w), u32(b.h), .ARGB8888)
 
-	cci: bl.Context_Create_Info // zero = synchronous, single-threaded
-	ctx: bl.Context_Core
-	bl.context_init_as(&ctx, &img, &cci)
-	defer bl.context_destroy(&ctx)
+	// Everything goes into a root scene in logical pixels, scaled to the buffer.
+	root := tvg.scene_new()
+	tvg.paint_scale(root, scale)
+	tvg.canvas_add(c, root)
 
-	// background: replace, don't blend (buffers are reused)
-	bl.context_set_comp_op(&ctx, .SRC_COPY)
-	bl.context_fill_all_rgba32(&ctx, to_rgba32(BG))
-	bl.context_set_comp_op(&ctx, .SRC_OVER)
+	w, h := f32(st.width), f32(st.height)
+	tvg.scene_add(root, rect_shape(0, 0, w, h, 0, BG))
+	tvg.scene_add(root, rect_shape(0, h - 2, w, 2, 0, ACCENT))
 
-	// everything below is in logical pixels
-	sc := [2]f64{scale, scale}
-	bl.context_apply_transform_op(&ctx, .SCALE, &sc)
-
-	line := bl.Rect{0, f64(st.height) - 2, f64(st.width), 2}
-	bl.context_fill_rect_d_rgba32(&ctx, &line, to_rgba32(ACCENT))
-
+	// microui Clip commands start a new clipped sub-scene.
+	group := root
 	pcm: ^mu.Command
 	for variant in mu.next_command_iterator(&st.ui, &pcm) {
 		switch cmd in variant {
 		case ^mu.Command_Clip:
-			bl.context_restore_clipping(&ctx)
-			r := bl.Rect{f64(cmd.rect.x), f64(cmd.rect.y), f64(cmd.rect.w), f64(cmd.rect.h)}
-			bl.context_clip_to_rect_d(&ctx, &r)
+			r := cmd.rect
+			group = tvg.scene_new()
+			tvg.paint_set_clip(group, rect_shape(f32(r.x), f32(r.y), f32(r.w), f32(r.h), 0, {0, 0, 0, 255}))
+			tvg.scene_add(root, group)
 		case ^mu.Command_Rect:
 			// With NO_FRAME and no borders, the only rects are button frames.
 			if cmd.color.a == 0 do continue
-			rr := bl.Round_Rect{f64(cmd.rect.x), f64(cmd.rect.y), f64(cmd.rect.w), f64(cmd.rect.h), RADIUS, RADIUS}
-			bl.context_fill_geometry_rgba32(&ctx, .ROUND_RECT, &rr, to_rgba32(cmd.color))
+			r := cmd.rect
+			tvg.scene_add(group, rect_shape(f32(r.x), f32(r.y), f32(r.w), f32(r.h), RADIUS, cmd.color))
 		case ^mu.Command_Text:
-			origin := bl.Point{f64(cmd.pos.x), f64(cmd.pos.y) + f64(st.metrics.ascent)}
-			bl.context_fill_utf8_text_d_rgba32(&ctx, &origin, &st.font, raw_data(cmd.str), len(cmd.str), to_rgba32(cmd.color))
+			// ThorVG's text origin is the top of the line box, like microui's pos.
+			t := new_text(strings.clone_to_cstring(cmd.str, context.temp_allocator))
+			tvg.text_set_color(t, cmd.color.r, cmd.color.g, cmd.color.b)
+			if cmd.color.a != 255 do tvg.paint_set_opacity(t, cmd.color.a)
+			tvg.paint_translate(t, f32(cmd.pos.x), f32(cmd.pos.y))
+			tvg.scene_add(group, t)
 		case ^mu.Command_Icon, ^mu.Command_Jump:
 		}
 	}
-	bl.context_end(&ctx)
+
+	tvg.canvas_update(c)
+	tvg.canvas_draw(c, true) // clear = buffers are reused
+	tvg.canvas_sync(c)
 }
 
 // Draws and commits one frame. Returns false if no buffer was free
 // (we stay dirty and retry when the compositor releases one).
 draw :: proc() -> bool {
-	scale := f64(st.scale120) / 120
-	pw := i32(math.round(f64(st.width) * scale))
-	ph := i32(math.round(f64(st.height) * scale))
+	scale := f32(st.scale120) / 120
+	pw := i32(math.round(f32(st.width) * scale))
+	ph := i32(math.round(f32(st.height) * scale))
 	if pw <= 0 || ph <= 0 do return true
 
 	b := get_buffer(pw, ph)
@@ -583,6 +609,12 @@ init :: proc() -> bool {
 	}
 	if st.seat != nil do wl.seat_add_listener(st.seat, &seat_listener, nil)
 
+	// 0 threads: render synchronously on this thread
+	if tvg.engine_init(0) != .SUCCESS {
+		fmt.eprintln("thorvg engine_init failed")
+		return false
+	}
+	st.canvas = tvg.swcanvas_create(.DEFAULT)
 	if !font_load() do return false
 	ui_init()
 	st.tz, _ = timezone.region_load("local")
@@ -676,9 +708,9 @@ main :: proc() {
 		}
 	}
 
-	bl.glyph_buffer_destroy(&st.gb)
-	bl.font_destroy(&st.font)
-	bl.font_face_destroy(&st.face)
+	tvg.paint_rel(st.measurer)
+	tvg.canvas_destroy(st.canvas)
+	tvg.engine_term()
 	wlr.layer_surface_v1_destroy(st.layer_surface)
 	wl.surface_destroy(st.surface)
 	wl.display_disconnect(st.display)

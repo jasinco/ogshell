@@ -1,21 +1,19 @@
 #!/bin/sh
-# Build ogbar. Builds the vendored Blend2D static library first if needed.
+# Build ogbar. Builds the vendored ThorVG static library first if needed.
 #   ./build.sh          release build
 #   ./build.sh debug    debug build
 #   ./build.sh run      release build, then run
 set -e
 cd "$(dirname "$0")"
 
-if [ ! -f build/blend2d/libblend2d.a ]; then
-	git submodule update --init deps/blend2d deps/odin-wayland
-	cmake -S deps/blend2d -B build/blend2d -G Ninja \
-		-DCMAKE_BUILD_TYPE=Release \
-		-DBLEND2D_STATIC=ON \
-		-DBLEND2D_NO_JIT=ON \
-		-DBLEND2D_NO_STDCXX=ON \
-		-DBLEND2D_NO_INSTALL=ON \
-		-DCMAKE_POSITION_INDEPENDENT_CODE=ON
-	cmake --build build/blend2d
+if [ ! -f build/thorvg/src/libthorvg-1.a ]; then
+	git submodule update --init deps/thorvg deps/odin-wayland
+	# CPU engine + TTF loader + C API only; no threads/OpenMP, no SVG/Lottie.
+	meson setup build/thorvg deps/thorvg --buildtype=release \
+		-Ddefault_library=static -Dstatic=true \
+		-Dengines=cpu -Dloaders=ttf -Dsavers= -Dbindings=capi \
+		-Dthreads=false -Dextra= -Dtests=false -Db_pie=true
+	ninja -C build/thorvg
 fi
 
 case "${1:-build}" in

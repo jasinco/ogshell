@@ -1,6 +1,6 @@
 [submodule "deps/odin-wayland"]
 	path = deps/odin-wayland
 	url = https://github.com/yasinkaraaslan/odin-wayland.git
-[submodule "deps/blend2d"]
-	path = deps/blend2d
-	url = https://github.com/blend2d/blend2d.git
+[submodule "deps/thorvg"]
+	path = deps/thorvg
+	url = https://github.com/thorvg/thorvg.git

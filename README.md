@@ -3,12 +3,21 @@
 A small Wayland status bar written in Odin, drawn entirely on the CPU:
 
 - **microui** (`vendor:microui`) runs the widgets: hover, click, and a list of draw commands.
-- **Blend2D** draws those commands into a shared-memory buffer (`wl_shm`) with anti-aliased shapes and shaped text.
+- **ThorVG** turns those commands into a vector scene (shapes, text, clip groups) and rasterizes it with its software engine straight into a shared-memory buffer (`wl_shm`).
 - **odin-wayland** plus generated protocol bindings handle the window: layer-shell to dock it, fractional-scale for sharp HiDPI, and cursor-shape for the mouse cursor.
 
-No SDL, EGL or GPU. Blend2D is linked statically, so the only shared libraries are libwayland-client and libc.
+No SDL, EGL or GPU. ThorVG is linked statically. It's C++, so the shared libraries are libwayland-client, libc and libstdc++.
 
-Branches: `main` has the SDL3 version, and `cpu-render` has the stb_truetype version without a UI library.
+Branches:
+
+| Branch | Rendering |
+|---|---|
+| `main` | SDL3 |
+| `cpu-render` | stb_truetype, no UI library |
+| `blend2d-microui` | Blend2D + microui |
+| `thorvg-microui` | ThorVG + microui (this one) |
+
+After switching branches, run `git submodule update --init`, because each branch uses different submodules.
 
 Tested on niri. It should also work on other compositors that support `zwlr_layer_shell_v1`, such as Sway and Hyprland.
 
@@ -16,13 +25,13 @@ Tested on niri. It should also work on other compositors that support `zwlr_laye
 
 - Odin (built with `dev-2026-12`)
 - libwayland-client
-- cmake, ninja and a C++ compiler, to build Blend2D
+- meson, ninja and a C++ compiler, to build ThorVG
 - The font set in `FONT_PATH` in `main.odin` (default: Noto Sans Medium)
 
 On Arch:
 
 ```sh
-sudo pacman -S wayland noto-fonts cmake ninja gcc
+sudo pacman -S wayland noto-fonts meson ninja gcc
 ```
 
 Clone with submodules, or initialize them afterwards. `build.sh` does this for you.
@@ -35,18 +44,20 @@ git clone --recursive <repo>
 ## Build & run
 
 ```sh
-./build.sh          # builds Blend2D on first run, then ogbar (release)
+./build.sh          # builds ThorVG on first run, then ogbar (release)
 ./build.sh debug    # debug build
 ./build.sh run      # build and run
 ```
 
-On first run, `build.sh` builds `build/blend2d/libblend2d.a` with these settings:
+On first run, `build.sh` builds `build/thorvg/src/libthorvg-1.a` (~600 KB) from the `deps/thorvg` submodule, pinned to tag **v1.1.4**, with these settings:
 
-- `BLEND2D_STATIC=ON`
-- `BLEND2D_NO_JIT=ON`: no asmjit; the generic pipelines are plenty fast for a bar.
-- `BLEND2D_NO_STDCXX=ON`: no libstdc++.
+- `engines=cpu`: software rasterizer only.
+- `loaders=ttf`: only the font loader; no SVG, Lottie or images.
+- `bindings=capi`: the C API that the Odin binding uses.
+- `threads=false`, `extra=`: no task scheduler, no OpenMP; rendering is synchronous.
+- `default_library=static`, `static=true`
 
-After that, plain `odin build . -out:ogbar` works too. To rebuild Blend2D (after updating the submodule), run `rm -rf build/blend2d` and then `./build.sh`.
+After that, plain `odin build . -out:ogbar` works too. To rebuild ThorVG (after moving the submodule to another tag), run `rm -rf build/thorvg` and then `./build.sh`. To enable SVG icons later, add `svg` to `-Dloaders` and bind `tvg_picture_*`.
 
 Ctrl-C (SIGINT) kills it without cleanup, which is harmless because the compositor removes the surface when the connection closes.
 
@@ -58,11 +69,11 @@ Ctrl-C (SIGINT) kills it without cleanup, which is harmless because the composit
 
 ```
 main.odin                                  the bar
-build.sh                                   builds Blend2D (once), then ogbar
-bindings/blend2d/blend2d.odin              HAND-WRITTEN minimal Blend2D C bindings
+build.sh                                   builds ThorVG (once), then ogbar
+bindings/thorvg/thorvg.odin                HAND-WRITTEN minimal ThorVG C bindings
 deps/odin-wayland/                         submodule: yasinkaraaslan/odin-wayland
-deps/blend2d/                              submodule: blend2d/blend2d (v0.21.x)
-build/blend2d/                             Blend2D build output (gitignored)
+deps/thorvg/                               submodule: thorvg/thorvg (tag v1.1.4)
+build/thorvg/                              ThorVG build output (gitignored)
 protocols/wlr-layer-shell-unstable-v1.xml  protocol XML from wlr-protocols
 protocols/wlr/layer_shell.odin             GENERATED bindings (package wlr)
 protocols/fractional-scale-v1.xml          protocol XML from wayland-protocols (staging)
@@ -73,42 +84,27 @@ protocols/wpcs/cursor_shape.odin           GENERATED bindings (package wpcs)
 
 `wp_viewporter` comes ready-made from `deps/odin-wayland/wp`.
 
-## Blend2D bindings
+## ThorVG bindings
 
-`bindings/blend2d/blend2d.odin` is written by hand and covers only the functions ogbar uses. Blend2D ≥ 0.21 uses **snake_case** C names (`bl_context_fill_utf8_text_d_rgba32`), so many examples you find online use old names (`blContextFillUtf8TextD`). The binding uses `link_prefix = "bl_"`.
+`bindings/thorvg/thorvg.odin` is written by hand from `deps/thorvg/src/bindings/capi/thorvg_capi.h` and covers only what ogbar uses. It uses `link_prefix = "tvg_"`, so `tvg_shape_new` becomes `tvg.shape_new`.
 
-To add a function:
+The ThorVG C API is mostly opaque handles (`Tvg_Canvas`, `Tvg_Paint`), so there are few struct layouts to get wrong. The only structs are `Text_Metrics` (4 floats), `Glyph_Metrics` (2 floats + 2 points) and `Point`. Enums are C `int`.
 
-1. Find it in `deps/blend2d/blend2d/core/*.h`. Use `/usr/bin/grep`; `ugrep` skips these files.
-2. Copy the signature into the `foreign lib` block, without the `bl_` prefix.
-3. Mirror any new struct exactly. To check sizes, compile a small C file that prints `sizeof(BLWhatever)`:
+To add a function, copy its signature from the header into the `foreign lib` block without the `tvg_` prefix.
 
-```c
-#define BL_STATIC
-#include <blend2d/blend2d.h>
-#include <stdio.h>
-int main(void) { printf("%zu\n", sizeof(BLFontMetrics)); }
-// cc -Ideps/blend2d check.c && ./a.out
-```
+### ThorVG behavior to know
 
-Compare the result with `size_of(bl.Font_Metrics)` in Odin. Known sizes:
+These were checked against v1.1.4 with a small C test program:
 
-| Type | Size |
-|---|---|
-| `Context_Create_Info` | 32 |
-| `Context_Cookie` | 16 |
-| `Font_Metrics` | 64 |
-| `Text_Metrics` | 80 |
-| `*_Core` objects | 16 |
-| `Glyph_Buffer_Core` | 8 |
-| `Round_Rect` | 48 |
-
-Watch out for these:
-
-- Every `BL*Core` (image, context, font, font face) is a 16-byte opaque `BLObjectDetail`. Call its `*_init` before use and `*_destroy` after.
-- C enums are 32-bit, so Odin enums are `u32`.
-- The `*_rgba32` drawing calls take `0xAARRGGBB` with **straight** alpha. Blend2D premultiplies internally.
-- Image format `PRGB32` is premultiplied ARGB, byte-identical to `wl_shm` `ARGB8888`. That's why Blend2D can draw directly into the shm buffer through `image_init_as_from_data`.
+- **Font name.** `tvg_font_load(path)` registers the font under its **file name without extension** (`NotoSans-Medium`). Pass that name to `tvg_text_set_font`.
+- **Font size is in points.** Pixels = points × 96/72. Use `tvg.px_to_pt`.
+- **Text origin is the top of the line box,** at the ascent, not the baseline. That's the same as microui's `Command_Text.pos`, so text can be translated there directly.
+- **Measuring.** `tvg_text_get_glyph_metrics` walks a UTF-8 string one character at a time and returns each `advance`. It works without a canvas, and summing the advances gives the width. `tvg_paint_get_aabb` only gives correct values after `tvg_canvas_update`.
+- **`tvg_text_get_text_metrics`** gives ascent (positive) and descent (**negative**), so line height = `ascent - descent`.
+- **Ownership.** Paints added to a scene or canvas are owned by it. `tvg_canvas_remove(canvas, NULL)` removes and frees everything. A paint you never add, like the `measurer`, must be freed with `tvg_paint_rel`.
+- **Colorspace.** `TVG_COLORSPACE_ARGB8888` is premultiplied, byte-identical to `wl_shm` `ARGB8888`. The software canvas renders straight into the mmapped shm buffer.
+- **Clipping.** `tvg_paint_set_clip(scene, shape)` (since 1.0) clips a whole scene to a shape. Before 1.0 this was `set_composite(CLIP_PATH)`.
+- **The API changed a lot between 0.15 and 1.0.** Many older examples on the web use the 0.x C API and won't match this binding.
 
 ## Regenerating the protocol bindings
 
@@ -173,7 +169,7 @@ cd ../.. && odin check protocols/wpcs -no-entry-point
 3. **Scale.** `preferred_scale` arrives as scale × 120 (180 = 1.5×).
    - The buffer is `round(logical × scale)` pixels.
    - `viewport.set_destination(logical w, h)` maps it back to logical size.
-   - Blend2D draws with a `SCALE` transform, so microui and all drawing code stay in **logical** pixels while the output is at native resolution.
+   - The root ThorVG scene gets `tvg_paint_scale(scale)`, so microui and all drawing code stay in **logical** pixels while vector shapes and text are rasterized at native resolution.
    - Don't use `wl_surface.set_buffer_scale` together with the viewport.
 4. **Buffers.** Two `wl_shm` buffers, each a `memfd_create` + `mmap` region.
    - A buffer is `busy` from commit until niri sends `wl_buffer.release`.
@@ -187,14 +183,16 @@ cd ../.. && odin check protocols/wpcs -no-entry-point
    - One window with `NO_FRAME | NO_TITLE | …` covers the bar.
    - Widgets are placed with `layout_set_next(rect, relative = false)`, because microui's row layout can't center.
    - Per-widget text colors work by swapping `style.colors[.TEXT]` around the call.
-   - Blend2D provides microui's `text_width` and `text_height`: a glyph buffer goes through `font_shape` and then `font_get_text_metrics`.
-7. **Render** (`render`). Wrap the shm memory as a `PRGB32` image (no copy), then:
-   - Clear with `SRC_COPY`, because buffers are reused.
+   - ThorVG provides microui's `text_width` (sum of `tvg_text_get_glyph_metrics` advances) and `text_height` (`ascent - descent`).
+7. **Render** (`render`). ThorVG keeps a scene graph (retained mode), and ogbar rebuilds it from microui's command list every frame. Each frame:
+   - Remove all paints from the last frame and point the software canvas at the free shm buffer.
+   - Create a root scene scaled to the output, with a background rect and the accent line.
    - Walk microui's command list:
-     - `Clip` → `clip_to_rect_d`
-     - `Rect` → round rect (button background)
-     - `Text` → `fill_utf8_text_d` at `pos.y + ascent` (microui positions are top-left, Blend2D's are the baseline)
-   - The Blend2D context is created and destroyed each frame. That's cheap and keeps no state.
+     - `Clip` → a new sub-scene clipped to that rect (`tvg_paint_set_clip`); the following commands go into it.
+     - `Rect` → round-rect shape (button background)
+     - `Text` → text paint translated to `pos`
+   - Call `canvas_update`, then `canvas_draw(clear = true)` (buffers are reused), then `canvas_sync`.
+   - Rebuilding a dozen paints once a second is negligible. A busier UI could keep the paints and only update the ones that changed.
 8. **Event loop.** `poll()` waits on the Wayland connection and a `timerfd` that fires on each wall-clock second, using the standard read sequence: `prepare_read` → `flush` → `poll` → `read_events`/`cancel_read` → `dispatch_pending`.
    - A redraw happens on a timer tick, a configure, a scale change, or input.
    - microui works out hover from the *previous* frame, so after input it draws one extra frame (`settle`).
@@ -208,11 +206,13 @@ Measured on niri at 1.5×; flat over time, no GPU memory:
 |---|---|---|
 | SDL3 (`main`) | ~107 MB | ~37 MB, plus ~25 MB GPU |
 | stb_truetype (`cpu-render`) | ~4.7 MB | ~2 MB |
-| Blend2D + microui (this branch) | ~8.5 MB | ~5.9 MB |
+| Blend2D + microui (`blend2d-microui`) | ~8.5 MB | ~5.9 MB |
+| ThorVG + microui (this branch) | ~7–9 MB | ~2.3–4.4 MB |
 
 ## Known limitations / TODO
 
-- Blend2D does no font fallback. Characters missing from `FONT_PATH` (CJK, emoji) don't render. Fallback would mean loading several faces and splitting text by which font has each glyph, or switching the text layer to fcft.
+- No per-glyph font fallback. Characters missing from `FONT_PATH` (CJK, emoji) don't render. Fallback would mean loading several fonts and splitting text by which font has each glyph, or switching the text layer to fcft.
+- No kerning or shaping queries in the ThorVG API. Widths are summed glyph advances, which match ThorVG's own simple layout.
 - No keyboard input. The bar uses `keyboard_interactivity = none`, so microui only gets the mouse.
 - No scroll input.
 - There is one bar, on whichever output niri picks. For one bar per monitor, bind each `wl_output` and create one layer surface per output.
