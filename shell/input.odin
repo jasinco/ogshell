@@ -1,6 +1,7 @@
 package shell
 
 import "core:sys/linux"
+import "core:time"
 
 import mu "vendor:microui"
 
@@ -51,6 +52,12 @@ Seat :: struct {
 	repeat_key:    u32, // evdev code being repeated, 0 = none
 	repeat_fd:     linux.Fd,
 	repeat_watch:  ^Watch,
+	repeat_last:   time.Tick, // when a repeat was last let through
+
+	// per evdev code, the compositor's timestamps (ms)
+	pressed_at, released_at: [256]u32,
+
+	text_input:    Text_Input, // textinput.odin
 }
 
 BTN_LEFT   :: 0x110 // linux/input-event-codes.h
@@ -74,6 +81,7 @@ push_event :: proc(w: ^Window, ev: Input_Event) {
 // A window is going away: drop references to it.
 @(private)
 seat_forget :: proc(w: ^Window) {
+	text_input_forget(w)
 	if S.seat.pointer_focus == w do S.seat.pointer_focus = nil
 	if S.seat.kb_focus == w {
 		S.seat.kb_focus = nil
@@ -97,6 +105,7 @@ seat_destroy :: proc() {
 	s := &S.seat
 	repeat_stop()
 	if s.repeat_fd > 0 do linux.close(s.repeat_fd)
+	text_input_destroy()
 	if s.cursor_dev != nil do wpcs.cursor_shape_device_v1_destroy(s.cursor_dev)
 	if s.pointer != nil do wl.pointer_release(s.pointer)
 	if s.keyboard != nil do wl.keyboard_release(s.keyboard)
@@ -273,12 +282,25 @@ keyboard_leave :: proc "c" (data: rawptr, k: ^wl.keyboard, serial: u32, surf: ^w
 	s.kb_focus = nil
 }
 @(private)
-keyboard_key :: proc "c" (data: rawptr, k: ^wl.keyboard, serial, time, key: u32, state: wl.keyboard_key_state) {
+keyboard_key :: proc "c" (data: rawptr, k: ^wl.keyboard, serial, ms, key: u32, state: wl.keyboard_key_state) {
 	context = S.ctx
 	s := &S.seat
 	pressed := state != .released
 	if pressed do s.last_serial = serial
-	key_event(key, pressed, false)
+
+	bounce, repeat := false, false
+	if key < len(s.pressed_at) {
+		if pressed {
+			// fcitx5 repeats held keys itself: a release and a press that both
+			// carry the time of the first press
+			repeat = ms != 0 && ms == s.pressed_at[key]
+			bounce = !repeat && s.kb_focus != nil && s.released_at[key] != 0 && ms - s.released_at[key] < s.kb_focus.key_debounce
+			s.pressed_at[key] = ms
+		} else {
+			s.released_at[key] = ms
+		}
+	}
+	if !bounce do key_event(key, pressed, repeat)
 
 	if !pressed && key == s.repeat_key do repeat_stop()
 	if pressed && s.keymap != nil && xkb.keymap_key_repeats(s.keymap, key + 8) != 0 do repeat_start(key)
@@ -321,9 +343,16 @@ key_event :: proc(key: u32, pressed, repeat: bool) {
 	s := &S.seat
 	w := s.kb_focus
 	if w == nil || s.state == nil do return
-
 	code := key + 8
 	sym := xkb.state_key_get_one_sym(s.state, code)
+	if repeat {
+		arrow := sym == xkb.KEY_Up || sym == xkb.KEY_Down || sym == xkb.KEY_Left || sym == xkb.KEY_Right
+		if w.only_arrows_repeat && !arrow do return
+		now := time.tick_now()
+		if time.tick_diff(s.repeat_last, now) < time.Duration(w.key_repeat_gap) * time.Millisecond * 9 / 10 do return // timers jitter
+		s.repeat_last = now
+	}
+
 	buf: [16]u8
 	n := int(xkb.state_key_get_utf8(s.state, code, &buf[0], len(buf)))
 	n = clamp(n, 0, len(buf) - 1)
@@ -398,6 +427,10 @@ repeat_start :: proc(key: u32) {
 	s.repeat_key = key
 	interval := 1_000_000_000 / int(s.repeat_rate)
 	delay := int(s.repeat_delay) * 1_000_000
+	if w := s.kb_focus; w != nil {
+		interval = max(interval, int(w.key_repeat_gap) * 1_000_000)
+		if w.key_repeat_delay > 0 do delay = min(delay, int(w.key_repeat_delay) * 1_000_000)
+	}
 	spec := linux.ITimer_Spec {
 		value    = {time_sec = uint(delay / 1e9), time_nsec = uint(delay % 1e9)},
 		interval = {time_sec = uint(interval / 1e9), time_nsec = uint(interval % 1e9)},

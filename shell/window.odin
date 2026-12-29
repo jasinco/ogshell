@@ -40,6 +40,12 @@ Window_Desc :: struct {
 	margin:         [Edge]i32,
 	keyboard:       Keyboard_Mode,
 
+	// against mistyping; all off by default
+	key_debounce:   u32,  // ms: ignore a key pressed again this soon after its release (a bouncing switch)
+	key_repeat_gap: u32,  // ms: at least about this long between repeats of a held key
+	key_repeat_delay: u32, // ms: a held key starts repeating after this, if the compositor's delay is longer
+	only_arrows_repeat: bool, // holding any other key acts once
+
 	// size in logical px; 0 along an axis anchored on both sides = stretch
 	width, height:  i32,
 
@@ -455,6 +461,7 @@ ui_frame :: proc(w: ^Window) {
 
 	pressed_outside := w.menu && ctx.mouse_pressed_bits != {} && w.panel.w > 0 && !rect_has(w.panel, ctx.mouse_pos)
 
+	S.seat.text_input.field = {} // set by text_field
 	mu.begin(ctx)
 	opts := mu.Options{.NO_TITLE, .NO_RESIZE, .NO_SCROLL, .NO_CLOSE, .NO_FRAME}
 	// keep the root filling the window when it is resized
@@ -464,6 +471,7 @@ ui_frame :: proc(w: ^Window) {
 		mu.end_window(ctx)
 	}
 	mu.end(ctx)
+	if !w.dead do text_input_sync(w)
 	if pressed_outside do window_close(w)
 }
 

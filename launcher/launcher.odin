@@ -45,6 +45,9 @@ Options :: struct {
 	dir:       string,   // default $OGLAUNCH_DIR, else $XDG_CONFIG_HOME/oglaunch
 	terminal:  []string, // command that runs a program in a terminal, e.g. {"kitty", "-e"}; default: found
 	closed:    proc(),
+	key_debounce: i32, // ms: the same key again this soon after its release is a slip; default 40, -1 = off
+	key_repeat:   i32, // ms between repeats of a held arrow key, the only keys that repeat; default 80
+	key_repeat_delay: i32, // ms before that starts; default 250, or the compositor's if shorter
 }
 
 DEFAULT_THEME :: Theme {
@@ -79,6 +82,9 @@ init :: proc(o: Options) {
 	if opts.font_size == 0 do opts.font_size = 14
 	if opts.width == 0 do opts.width = 640
 	if opts.rows == 0 do opts.rows = 8
+	if opts.key_debounce == 0 do opts.key_debounce = 40
+	if opts.key_repeat == 0 do opts.key_repeat = 80
+	if opts.key_repeat_delay == 0 do opts.key_repeat_delay = 250
 	if opts.dir == "" do opts.dir = config_dir()
 	theme = opts.theme.? or_else DEFAULT_THEME
 	base := strings.split(opts.font, ",", context.temp_allocator)[0]
@@ -121,6 +127,10 @@ open :: proc(folder := "", query := "") -> bool {
 	}
 	st.win = shell.menu_open(nil, {
 		namespace     = "oglaunch",
+		key_debounce   = u32(max(opts.key_debounce, 0)),
+		key_repeat_gap = u32(max(opts.key_repeat, 0)),
+		key_repeat_delay = u32(max(opts.key_repeat_delay, 0)),
+		only_arrows_repeat = true,
 		keyboard      = .Exclusive,
 		widget_radius = 8,
 		draw          = draw,
@@ -184,9 +194,9 @@ on_key :: proc(w: ^shell.Window, ev: shell.Key_Event) -> bool {
 		if v.loading do st.enter = true
 		else if it := selected_item(v); it != nil do activate(v, it)
 	case xkb.KEY_BackSpace:
-		// in an empty field: go up one folder (not when held down)
+		// in an empty field: go up one folder
 		if v.query_len > 0 || len(st.views) == 1 do return false
-		if !ev.repeat do pop_view()
+		pop_view()
 	}
 	return true
 }
@@ -299,7 +309,7 @@ draw_field :: proc(ctx: ^mu.Context, r: mu.Rect) {
 	tr := mu.Rect{x, r.y, r.x + r.w - x - 4, r.h}
 	id := mu.get_id(ctx, "query")
 	mu.set_focus(ctx, id) // the field always has the focus
-	if v.query_len == 0 {
+	if v.query_len == 0 && !shell.text_input_composing(ctx) {
 		hint := v.folder.description if v.folder.description != "" else "Search…"
 		shell.label(ctx, {tr.x + 6, tr.y, tr.w - 12, tr.h}, shell.fit_text(hint, tr.w - 12), theme.dim, opt = {})
 	}
@@ -308,7 +318,7 @@ draw_field :: proc(ctx: ^mu.Context, r: mu.Rect) {
 		ctx.textbox_state.selection = {v.query_len, v.query_len}
 		v.set_cursor = false
 	}
-	if .CHANGE in mu.textbox_raw(ctx, v.query[:], &v.query_len, id, tr, {.NO_FRAME}) do query_changed()
+	if .CHANGE in shell.text_field(ctx, v.query[:], &v.query_len, id, tr, {.NO_FRAME}) do query_changed()
 }
 
 @(private)

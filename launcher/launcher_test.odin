@@ -79,3 +79,18 @@ usage :: proc(t: ^testing.T) {
 	testing.expect(t, usage_value({5, 1000}, 1001) > usage_value({5, 1000}, 1000 + 90 * 86400))
 	testing.expect(t, usage_value({1000, 1000}, 1001) <= 101)
 }
+
+@(test)
+prefixes :: proc(t: ^testing.T) {
+	check :: proc(t: ^testing.T, s, prefix, want: string, want_ok: bool) {
+		rest, ok := cut_prefix(s, prefix)
+		testing.expectf(t, rest == want && ok == want_ok, "%q - %q -> %q %v", s, prefix, rest, ok)
+	}
+	check(t, "=2+2", "=", "2+2", true)
+	check(t, "＝2+2", "=", "2+2", true)
+	check(t, "？中文", "?", "中文", true)
+	check(t, "win x", "win", " x", true)
+	check(t, "wi", "win", "wi", false)
+	check(t, "", "?", "", false)
+	check(t, "中", "?", "中", false)
+}

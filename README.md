@@ -180,6 +180,15 @@ Mod+D { spawn "/path/to/oglaunch"; }
 | Esc | back, then close |
 | Backspace with nothing typed | back |
 
+Input methods work in the search box, and a folder's prefix also matches its
+full-width form (`？` for `?`).
+
+To avoid slips, only the arrow keys repeat when held (after 250 ms, every
+80 ms); any other key acts once per press. A key that bounces (pressed again within 40 ms of
+its release) counts once. `key_debounce`,
+`key_repeat_delay` and `key_repeat` in `launcher.Options` change the times. Text that an input method
+composes is up to the input method.
+
 What you use often moves up. If nothing else fits, the typed text can be run as
 a command. Usage counts are kept in `~/.local/state/oglaunch/history`.
 
@@ -269,7 +278,7 @@ main :: proc() {
 | **Outputs** (`output.odin`) | `Output{name, description, x, y, width, height, scale, user}`, announced through `output_added` / `output_removed`; `output_by_name` |
 | **Windows** (`window.odin`) | `window_open(Window_Desc)` for layer-shell surfaces: `layer`, `anchor`, `width`/`height` (0 = stretch along an axis anchored on both sides), `exclusive_zone`, `margin`, `keyboard` (`None`, `Exclusive`, `On_Demand`), `background`, `corner_radius`, `widget_radius`, and callbacks `draw`, `key`, `closed`, plus `user`. Change fields, then `window_update(w)`. `window_close`, `window_redraw`. |
 | **Popups** | `popup_open(parent, anchor_rect, desc, placement = .Below, grab = true)`: an xdg popup placed by the compositor (it slides or flips to stay on screen). With `grab`, a click outside closes it. Opening one from a click handler gives the grab its input serial. |
-| **Input** (`input.odin`) | Pointer, buttons and scroll go to microui (`ctx.scroll_delta`). Keyboard via xkbcommon: text and editing keys go to microui (so `mu.textbox` works), with key repeat. A window's `key` hook sees each `Key_Event{sym, text, pressed, repeat, ctrl, shift, alt, logo}` first and can consume it. The cursor turns into a hand over anything hovered. |
+| **Input** (`input.odin`) | Pointer, buttons and scroll go to microui (`ctx.scroll_delta`). Keyboard via xkbcommon: text and editing keys go to microui (so `mu.textbox` works), with key repeat; `key_debounce`, `key_repeat_delay`, `key_repeat_gap` and `only_arrows_repeat` in `Window_Desc` tame it. For input methods (fcitx5, ibus), use `text_field` instead (`textinput.odin`): it shows the text being composed, and tells the input method where the caret is and, with `purpose`, what the field is for. `text_input_composing` says whether something is being composed. A window's `key` hook sees each `Key_Event{sym, text, pressed, repeat, ctrl, shift, alt, logo}` first and can consume it. The cursor turns into a hand over anything hovered. |
 | **Text** (`text.odin`) | `font_create(pattern, size)` returns a `mu.Font` to pass to widgets or set as `ctx.style.font`. Fonts are created per output scale on demand. `text_width`, `text_height` in logical px. |
 | **Widgets** (`widgets.odin`) | `label`, `button` (returns which mouse buttons clicked it; a stable `id` keeps it the same widget while its text changes), `hovered`, `center`, and `row` / `row_label` / `row_button` / `row_slot` / `row_remaining` for bars that fill from both ends. All of microui's own widgets work too. |
 | **Sources** (`sources.odin`) | `timer_start(interval, cb, align, repeat)` / `timer_stop`; `process_run(argv, on_line, on_exit)` streams stdout lines (pidfd-reaped, no zombies); `exec(argv...)`, `exec_shell(cmdline)`, `process_kill`; `read_file` for `/proc` and `/sys`; `unix_connect`, `write_all`, `Line_Reader` for socket protocols. |
@@ -309,6 +318,7 @@ shell/                                     the toolkit (package shell)
   output.odin                              wl_output tracking
   window.odin                              layer-shell windows, xdg popups, shm buffers, frames
   input.odin                               seat, pointer, keyboard (xkb), key repeat, cursor
+  textinput.odin                           input methods: text_field, composed text (text-input-v3)
   render.odin                              microui commands -> layers -> ThorVG + fcft
   text.odin                                fonts per scale, measuring
   widgets.odin                             label, button, row layout, slider, progress, fit_text
@@ -344,6 +354,8 @@ protocols/cursor-shape-v1.xml              protocol XML from wayland-protocols (
 protocols/wpcs/cursor_shape.odin           GENERATED bindings (package wpcs)
 protocols/idle-inhibit-unstable-v1.xml     protocol XML from wayland-protocols (unstable)
 protocols/zwpii/idle_inhibit.odin          GENERATED bindings (package zwpii)
+protocols/text-input-unstable-v3.xml       protocol XML from wayland-protocols (unstable)
+protocols/zwpti/text_input.odin            GENERATED bindings (package zwpti)
 ```
 
 `wp_viewporter` and `xdg_wm_base` come ready-made from `deps/odin-wayland/wp` and `deps/odin-wayland/xdg`.
@@ -463,6 +475,16 @@ cd protocols/zwpii
 cd ../.. && odin check protocols/zwpii -no-entry-point
 ```
 
+### text-input (no fixes needed)
+
+```sh
+curl -fsSL -o protocols/text-input-unstable-v3.xml \
+  https://gitlab.freedesktop.org/wayland/wayland-protocols/-/raw/main/unstable/text-input/text-input-unstable-v3.xml
+cd protocols/zwpti
+/tmp/wl-scanner ../text-input-unstable-v3.xml text_input.odin zwpti false false ../../deps/odin-wayland
+cd ../.. && odin check protocols/zwpti -no-entry-point
+```
+
 ## How it works
 
 1. **Globals.** `wl_compositor`, `wl_shm`, `wl_seat` (v5), every `wl_output` (v4) and `zwlr_layer_shell_v1`; if available `xdg_wm_base` (popups), `wp_viewporter`, `wp_fractional_scale_manager_v1` and `wp_cursor_shape_manager_v1`. Outputs are announced on their first `done`; `global_remove` closes their windows.
@@ -529,12 +551,12 @@ The ashell-style bar runs more services (D-Bus on two buses, NetworkManager, UPo
 
 ## Known limitations / TODO
 
-- The launcher has no input method support, so CJK text can be shown but not typed.
+- Input methods don't get the text around the caret, so features that rewrite already finished text don't work.
 - The launcher shows at most 5000 items per folder.
 - Text color alpha is applied to normal glyphs but not to color emoji.
 - Layers are only as fine as microui's root containers. Two overlapping widgets inside the *same* container would still draw text above both shapes; microui never does that by itself.
 - Rects partly cut by a clip rect lose the rounding on the cut side (microui clips them to plain rects before the toolkit sees them).
-- Only the first `wl_seat` is used. No touch or tablet input, no input method (`zwp_text_input_v3`), no clipboard for microui's textbox (Ctrl+C/V stay inside the textbox).
+- Only the first `wl_seat` is used. No touch or tablet input, no clipboard for microui's textbox (Ctrl+C/V stay inside the textbox).
 - Output changes after the first `done` (mode, scale) update the `Output` struct but don't call `output_added` again; windows follow scale changes through fractional-scale.
 - Compared with ashell: no tooltips (custom modules' `tooltip` is read but not shown), no Hyprland/Sway support (workspaces, title and layouts come from niri), no `KeyboardSubmap`, no scroll on menus with very long lists (lists are capped instead), no hover menus. The OSD only shows for IPC changes, as in ashell.
 - Audio goes through `pactl` child processes instead of the native PulseAudio/PipeWire API, so each audio change starts a process (sliders are rate-limited to one change per 60 ms).

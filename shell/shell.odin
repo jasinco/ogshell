@@ -42,6 +42,7 @@ import wlr "../protocols/wlr"
 import wpcs "../protocols/wpcs"
 import wpfs "../protocols/wpfs"
 import zwpii "../protocols/zwpii"
+import "../protocols/zwpti"
 
 Config :: struct {
 	app_id:         string, // default layer namespace and IPC socket name
@@ -86,6 +87,7 @@ Shell :: struct {
 	frac_mgr:     ^wpfs.fractional_scale_manager_v1,
 	cursor_mgr:   ^wpcs.cursor_shape_manager_v1,
 	idle_mgr:     ^zwpii.idle_inhibit_manager_v1,
+	text_input_mgr: ^zwpti.text_input_manager_v3,
 
 	seat:         Seat,
 	outputs:      [dynamic]^Output,
@@ -176,6 +178,8 @@ registry_global :: proc "c" (data: rawptr, reg: ^wl.registry, name: u32, iface: 
 		S.frac_mgr = cast(^wpfs.fractional_scale_manager_v1)wl.registry_bind(reg, name, &wpfs.fractional_scale_manager_v1_interface, 1)
 	case zwpii.idle_inhibit_manager_v1_interface.name:
 		S.idle_mgr = cast(^zwpii.idle_inhibit_manager_v1)wl.registry_bind(reg, name, &zwpii.idle_inhibit_manager_v1_interface, 1)
+	case zwpti.text_input_manager_v3_interface.name:
+		S.text_input_mgr = cast(^zwpti.text_input_manager_v3)wl.registry_bind(reg, name, &zwpti.text_input_manager_v3_interface, 1)
 	case wpcs.cursor_shape_manager_v1_interface.name:
 		S.cursor_mgr = cast(^wpcs.cursor_shape_manager_v1)wl.registry_bind(reg, name, &wpcs.cursor_shape_manager_v1_interface, 1)
 	}
@@ -271,6 +275,8 @@ init :: proc() -> bool {
 		fmt.eprintln("shell: the compositor lacks wl_compositor, wl_shm or zwlr_layer_shell_v1")
 		return false
 	}
+
+	text_input_create()
 
 	// 0 threads: render synchronously on this thread.
 	if tvg.engine_init(0) != .SUCCESS {

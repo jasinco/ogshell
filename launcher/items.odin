@@ -7,6 +7,7 @@ import "core:os"
 import "core:slice"
 import "core:strings"
 import "core:time"
+import "core:unicode/utf8"
 
 import "../shell"
 
@@ -175,12 +176,28 @@ query_changed :: proc() {
 prefixed :: proc(v: ^View) -> (f: ^Folder, rest: string) {
 	q := query_of(v)
 	for &it in v.items {
-		if it.kind != .Folder || it.folder.prefix == "" || !strings.has_prefix(q, it.folder.prefix) do continue
+		if it.kind != .Folder || it.folder.prefix == "" do continue
+		after, ok := cut_prefix(q, it.folder.prefix)
+		if !ok do continue
 		if f != nil && len(it.folder.prefix) <= len(f.prefix) do continue // the longest wins
 		f = &it.folder
-		rest = strings.trim_left_space(q[len(f.prefix):])
+		rest = strings.trim_left_space(after)
 	}
 	return
+}
+
+// strings.trim_prefix, except that the full-width forms an input method types
+// ("？", "＝") match the plain ones.
+@(private)
+cut_prefix :: proc(s, prefix: string) -> (rest: string, ok: bool) {
+	plain :: proc(r: rune) -> rune {return r - 0xfee0 if r >= '！' && r <= '～' else r}
+	rest = s
+	for p in prefix {
+		r, n := utf8.decode_rune(rest)
+		if n == 0 || plain(r) != plain(p) do return s, false
+		rest = rest[n:]
+	}
+	return rest, true
 }
 
 // Fills v.shown for the current query.
