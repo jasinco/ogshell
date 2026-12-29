@@ -22,16 +22,16 @@ Everything is drawn on the CPU:
 
 No SDL, EGL or GPU. ThorVG is linked statically (it's C++, so libstdc++ is linked too). fcft, pixman and xkbcommon come from the system.
 
-Branches:
+Branches (the others are earlier stages, kept for comparison):
 
 | Branch | Rendering |
 |---|---|
-| `main` | SDL3 |
+| `main` | ThorVG shapes + fcft text + microui: the toolkit, both bars and the launcher |
+| `38a0666` (a commit, the first version) | SDL3 |
 | `cpu-render` | stb_truetype, no UI library |
 | `blend2d-microui` | Blend2D + microui |
 | `thorvg-microui` | ThorVG shapes + fcft text + microui, as the `shell/` toolkit, with a small example shell |
 | `ashell` | the same toolkit plus services, and an ashell-style bar |
-| `organize` | `ashell` and the example shell of `thorvg-microui` side by side, with the programs in `cmd/` (this one) |
 
 After switching branches, run `git submodule update --init`, because each branch uses different submodules.
 
@@ -499,7 +499,7 @@ Measured on niri at 1.5×; flat over time, no GPU memory:
 
 | Version | Total resident | Fair share (PSS) |
 |---|---|---|
-| SDL3 (`main`) | ~107 MB | ~37 MB, plus ~25 MB GPU |
+| SDL3 (`38a0666`) | ~107 MB | ~37 MB, plus ~25 MB GPU |
 | stb_truetype (`cpu-render`) | ~4.7 MB | ~2 MB |
 | Blend2D + microui (`blend2d-microui`) | ~8.5 MB | ~5.9 MB |
 | ThorVG + microui, ThorVG text (`e0e64f7`) | ~7–9 MB | ~2.3–4.4 MB |
