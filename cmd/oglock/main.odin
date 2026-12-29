@@ -13,6 +13,7 @@ package main
 import "core:c"
 import "core:c/libc"
 import "core:fmt"
+import "core:hash"
 import "core:mem"
 import "core:os"
 import "core:strings"
@@ -23,7 +24,9 @@ import "core:time"
 import "../../shell"
 import "../../shell/pam"
 
-APP_ID :: "oglock"
+// How long to wait for a locker, before it counts as failed. Shorter than the
+// 5 seconds that logind gives us before it suspends anyway.
+TIMEOUT :: 4 * time.Second
 
 // how the locker ended
 UNLOCKED :: 0 // also: the compositor ended the lock
@@ -31,14 +34,16 @@ LOST     :: 1 // could not start, or lost the compositor
 REFUSED  :: 3 // the compositor can't lock, or another locker is running
 STOPPED  :: 4 // by a signal; the session stays locked
 
+app_id:   string // one per compositor: another session's lock doesn't lock this one
 service:  string // PAM's
 ready_fd: linux.Fd = -1 // tells the first process that the screen is locked
 
 main :: proc() {
 	if pam.is_helper() do pam.helper_main()
 
+	app_id = session_app_id()
 	args := os.args[1:]
-	if len(args) > 0 && args[0] == "msg" do os.exit(shell.run({app_id = APP_ID})) // only sends it
+	if len(args) > 0 && args[0] == "msg" do os.exit(shell.run({app_id = app_id})) // only sends it
 	check := false
 	for a in args {
 		switch a {
@@ -68,7 +73,14 @@ main :: proc() {
 		}
 	}
 
-	if wait_for_running() do return // locked already
+	switch wait_for_running() {
+	case .Locked:
+		return // already
+	case .Stuck:
+		fmt.eprintln("oglock: another oglock is running, but doesn't answer; the screen may NOT be locked")
+		os.exit(LOST)
+	case .None:
+	}
 
 	fds: [2]linux.Fd
 	// a socket, not a pipe: writing to a pipe nobody reads any more kills
@@ -82,11 +94,22 @@ main :: proc() {
 	if pid > 0 {
 		linux.close(fds[1])
 		b: [1]u8
+		started := time.tick_now()
 		for {
+			left := TIMEOUT - time.tick_since(started)
+			if left <= 0 {
+				// It may still do it. Whoever locks first wins, so another locker
+				// can be tried now.
+				fmt.eprintln("oglock: locking takes too long; the screen may NOT be locked")
+				os.exit(LOST)
+			}
+			p := [1]linux.Poll_Fd{{fd = fds[0], events = {.IN}}}
+			ready, perr := linux.poll(p[:], i32(left / time.Millisecond) + 1)
+			if perr == .EINTR || (perr == nil && ready == 0) do continue
 			n, err := linux.read(fds[0], b[:])
 			if err == .EINTR do continue
 			if n == 1 do return
-			if wait_for_running() do return // another one was started at the same time
+			if wait_for_running() == .Locked do return // another one was started at the same time
 			fmt.eprintln("oglock: the screen is NOT locked")
 			os.exit(LOST)
 		}
@@ -97,16 +120,28 @@ main :: proc() {
 	supervise()
 }
 
-// If a locker is running, waits until it has locked.
-wait_for_running :: proc() -> bool {
-	for _ in 0 ..< 100 {
-		reply, running := shell.ipc_call(APP_ID, {"locked"})
-		if !running do return false
-		if strings.has_prefix(reply, "yes") do return true
-		time.sleep(50 * time.Millisecond)
-		free_all(context.temp_allocator)
+// The name of our socket. Sessions of the same user share XDG_RUNTIME_DIR, so
+// it has to tell their compositors apart.
+session_app_id :: proc() -> string {
+	name := compositor_socket()
+	dir := fmt.tprintf("%s/", os.get_env("XDG_RUNTIME_DIR", context.temp_allocator))
+	if strings.has_prefix(name, dir) && !strings.contains(name[len(dir):], "/") {
+		return fmt.aprintf("oglock-%s", name[len(dir):])
 	}
-	return false
+	return fmt.aprintf("oglock-%016x", hash.fnv64a(transmute([]u8)name)) // paths can be too long
+}
+
+// If a locker is running, waits until it has locked.
+wait_for_running :: proc() -> enum {None, Locked, Stuck} {
+	started := time.tick_now()
+	for {
+		left := TIMEOUT - time.tick_since(started)
+		if left <= 0 do return .Stuck
+		reply, running := shell.ipc_call(app_id, {"locked"}, left)
+		if !running do return .None
+		if strings.has_prefix(reply, "yes") do return .Locked
+		time.sleep(50 * time.Millisecond)
+	}
 }
 
 supervise :: proc() -> ! {
@@ -135,12 +170,13 @@ supervise :: proc() -> ! {
 		if waited && signal == 0 && code != LOST do os.exit(code)
 		if !compositor_alive() do os.exit(LOST)
 		// another locker may have taken over
-		if _, running := shell.ipc_call(APP_ID, {"ping"}); running do os.exit(LOST)
+		if _, running := shell.ipc_call(app_id, {"ping"}, TIMEOUT); running do os.exit(LOST)
 
 		// The session may be locked with nobody left to unlock it: try again.
 		// Only if it never worked, give up.
 		fmt.eprintfln("oglock: the locker ended unexpectedly (%s %d), restarting it",
 			"signal" if signal != 0 else "exit code", signal if signal != 0 else code)
+		shared.crashed = true
 		if !shared.locked {
 			early += 1
 			if early == 3 do os.exit(LOST)
@@ -151,8 +187,9 @@ supervise :: proc() -> ! {
 
 // Memory the supervisor and the lockers have in common.
 Shared :: struct {
-	locked: bool, // some locker of ours has locked the session
-	failed: i32,  // wrong passwords so far
+	locked:  bool, // some locker of ours has locked the session
+	crashed: bool, // one ended unexpectedly: do without the wallpaper, it may be why
+	failed:  i32,  // wrong passwords so far
 }
 @(private = "file") fallback: Shared
 shared: ^Shared = &fallback
@@ -163,11 +200,16 @@ shared_init :: proc "contextless" () {
 	if err == nil do shared = cast(^Shared)p
 }
 
-compositor_alive :: proc() -> bool {
+// The path of the compositor's socket.
+compositor_socket :: proc() -> string {
 	name := os.get_env("WAYLAND_DISPLAY", context.temp_allocator)
 	if name == "" do name = "wayland-0"
 	if name[0] != '/' do name = fmt.tprintf("%s/%s", os.get_env("XDG_RUNTIME_DIR", context.temp_allocator), name)
-	fd, ok := shell.unix_connect(name)
+	return name
+}
+
+compositor_alive :: proc() -> bool {
+	fd, ok := shell.unix_connect(compositor_socket())
 	if ok do linux.close(fd)
 	return ok
 }
@@ -176,7 +218,7 @@ run_locker :: proc() -> int {
 	pam.protect_memory()
 	linux.mlock(&st.password[0], len(st.password))
 	res := shell.run({
-		app_id   = APP_ID,
+		app_id   = app_id,
 		font     = config.font,
 		font_size = 15,
 		no_quit  = true,
@@ -194,6 +236,7 @@ run_locker :: proc() -> int {
 
 // `oglock --check`
 check_password :: proc() -> int {
+	pam.protect_memory()
 	old, new: posix.termios
 	tty := posix.tcgetattr(0, &old) == .OK
 	if tty {

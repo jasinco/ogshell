@@ -267,18 +267,30 @@ Tests: `odin test launcher`.
 ```sh
 ./oglock --check    # first: does it accept your password? Doesn't lock anything
 ./oglock            # lock
-./oglock msg locked # "yes" or "no" (from another terminal or over ssh)
+./oglock msg locked # "yes" or "no" (over ssh, set WAYLAND_DISPLAY and XDG_RUNTIME_DIR to those of the session)
 ```
 
-Configure it in `cmd/oglock/config.odin` (wallpaper: PNG or SVG; colours, fonts, clock, PAM services). Keys: Enter submits, Esc or Ctrl+U clears, and Esc also gives up on a check that hangs.
+Configure it in `cmd/oglock/config.odin` (wallpaper: PNG or SVG; colours, fonts, clock, PAM services). Keys: Enter submits, Esc or Ctrl+U clears, and Esc also gives up on a check that hangs; the next one then waits two seconds.
+
+For [swayidle](https://github.com/swaywm/swayidle), with swaylock in case `oglock` fails:
+
+```
+timeout 300 'systemd-run --user --scope --collect --quiet sh -c "oglock || swaylock -f" || swaylock -f'
+before-sleep 'systemd-run --user --scope --collect --quiet sh -c "oglock || swaylock -f" || swaylock -f'
+```
+
+`systemd-run` matters if swayidle is a systemd service: stopping or restarting that also kills what it started, and then nobody is left to ask for the password.
+
+Install it where only root can write, e.g. `sudo install -m755 oglock /usr/local/bin/oglock`, so that no other program of yours can replace it.
 
 How it keeps the screen locked:
 
 - The compositor does the locking. If `oglock` dies, the session stays locked and shows nothing of your windows. Only a password that PAM accepted unlocks it.
-- A small supervisor process starts the locker again if it crashes.
+- A small supervisor process starts the locker again if it crashes, then without the wallpaper, in case that is the reason.
+- Each session (compositor) has its own lock. If `oglock` isn't sure within 4 seconds that the screen is locked, it returns an error, so that you can start another locker.
 - If you `kill` it, nobody is left to ask for the password. From another TTY (Ctrl+Alt+F3), start a new one: `WAYLAND_DISPLAY=wayland-1 XDG_RUNTIME_DIR=/run/user/$UID ./oglock`, with the names of your session. It takes over the lock.
 - It refuses to lock if no PAM service from the config exists, because then no password would work. It uses `/etc/pam.d/oglock` if you make one, else swaylock's.
-- Each password is checked by a short-lived helper process, and is erased from memory as soon as it was handed over. Other programs of yours can't read the locker's memory, and it leaves no core dumps.
+- Each password is checked by a short-lived helper process, and is erased from memory as soon as it was handed over. Other programs of yours can't read the locker's memory or open the socket to the helper, and it leaves no core dumps.
 
 PAM counts wrong passwords: with `pam_faillock`'s defaults, three lock the account for ten minutes, for `sudo` as well. The locker shows PAM's message then.
 

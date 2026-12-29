@@ -8,7 +8,7 @@ package pam
 //
 //   if pam.is_helper() do pam.helper_main()
 //
-// The password goes to the helper through a pipe, never on a command line or
+// The password goes to the helper through a socket, never on a command line or
 // in the environment. Only exit code 0 *and* the line "ok" mean success.
 
 import "base:runtime"

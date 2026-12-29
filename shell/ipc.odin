@@ -12,6 +12,7 @@ import "core:fmt"
 import "core:os"
 import "core:strings"
 import "core:sys/linux"
+import "core:time"
 
 @(private)
 Ipc :: struct {
@@ -127,10 +128,12 @@ ipc_handle :: proc(args: []string) -> string {
 }
 
 // Sends a request to a running shell (any app_id) and waits for its reply,
-// which is temp-allocated. running = false: nobody is listening.
-ipc_call :: proc(app_id: string, args: []string) -> (reply: string, running: bool) {
-	fd, ok := unix_connect(ipc_socket_path(app_id, context.temp_allocator))
-	if !ok do return "", false
+// which is temp-allocated. running = false: nobody is listening. With a
+// timeout, a shell that hangs gives running = true and an empty reply.
+ipc_call :: proc(app_id: string, args: []string, timeout: time.Duration = 0) -> (reply: string, running: bool) {
+	fd, cerr := unix_connect_timeout(ipc_socket_path(app_id, context.temp_allocator), timeout)
+	if cerr == .EAGAIN do return "", true
+	if cerr != nil do return "", false
 	defer linux.close(fd)
 	req := strings.concatenate({strings.join(args, "\t", context.temp_allocator), "\n"}, context.temp_allocator)
 	if !write_all(fd, req) do return "error: could not send the request", true

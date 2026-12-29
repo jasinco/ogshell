@@ -26,6 +26,7 @@ st: struct {
 
 	check:     ^pam.Check, // being checked
 	again:     bool,       // Enter was pressed meanwhile
+	waiting:   bool,       // a check was given up: the next one must wait
 	accepted:  bool,       // correct, but the compositor hasn't confirmed the lock yet
 	message:   string,     // why it was refused
 	shakes:    int,        // refused attempts of this process, for the animation
@@ -44,6 +45,10 @@ fonts: struct {
 
 W :: 560 // the area that is drawn in, centred
 H :: 480
+
+// PAM makes a wrong password take about this long. Giving up on the check with
+// Esc must not be a way around that, or passwords could be tried much faster.
+GIVE_UP_DELAY :: 2 * time.Second
 
 setup :: proc() {
 	st.tz, _ = timezone.region_load("local")
@@ -128,6 +133,12 @@ on_key :: proc(w: ^shell.Window, ev: shell.Key_Event) -> bool {
 		if st.check != nil {
 			pam.cancel(st.check)
 			st.check = nil
+			st.waiting = true
+			shell.later(GIVE_UP_DELAY, proc(_: rawptr) {
+				st.waiting = false
+				if st.again do submit()
+				shell.redraw_all()
+			})
 		}
 		st.again = false
 		erase()
@@ -157,7 +168,7 @@ on_key :: proc(w: ^shell.Window, ev: shell.Key_Event) -> bool {
 
 submit :: proc() {
 	if st.len == 0 || st.accepted do return // an empty password would only count as a failure
-	if st.check != nil {
+	if st.check != nil || st.waiting {
 		st.again = true
 		return
 	}
@@ -201,7 +212,7 @@ draw :: proc(w: ^shell.Window, ctx: ^mu.Context) {
 	r := mu.Rect{(w.size.x - W) / 2, max((w.size.y - H) / 2, 0), W, H}
 	w.panel = r
 	// not before the lock is confirmed: loading a large picture takes a moment
-	if config.wallpaper != "" && w.user == nil && shell.session_locked() {
+	if config.wallpaper != "" && !shared.crashed && w.user == nil && shell.session_locked() {
 		w.user = &st
 		path := config.wallpaper
 		if strings.has_prefix(path, "~/") do path = fmt.tprintf("%s%s", os.get_env("HOME", context.temp_allocator), path[1:])
@@ -238,7 +249,7 @@ draw_field :: proc(ctx: ^mu.Context, field: mu.Rect) {
 	}
 	border := config.dim_text
 	border.a = 90
-	if st.check != nil || st.accepted do border = config.accent
+	if st.check != nil || st.accepted || (st.waiting && st.again) do border = config.accent
 	else if st.message != "" do border = config.error
 	else if st.runes > 0 do border = {config.accent.r, config.accent.g, config.accent.b, 150}
 	border = shell.animate_color(ctx, mu.get_id(ctx, "border"), border, 160)

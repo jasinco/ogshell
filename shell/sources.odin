@@ -8,6 +8,7 @@ import "core:fmt"
 import "core:os"
 import "core:strings"
 import "core:sys/linux"
+import "core:sys/posix"
 import "core:time"
 
 // ---------------------------------------------------------------------------
@@ -78,7 +79,8 @@ Process :: struct {
 
 // Runs argv[0] (looked up in PATH) and streams its stdout line by line.
 // Pass nil for on_line to ignore the output. The Process is freed after
-// on_exit returns. dir: working directory ("" = ours).
+// on_exit returns. dir: working directory ("" = ours). stdin: at most 4 KB
+// that the program can read there, followed by the end of the file.
 process_run :: proc(argv: []string, on_line: proc(p: ^Process, line: string) = nil, on_exit: proc(p: ^Process, code: int) = nil, user: rawptr = nil, dir := "", stdin: []u8 = nil) -> ^Process {
 	p := new(Process)
 	p^ = {on_line = on_line, on_exit = on_exit, user = user}
@@ -95,17 +97,20 @@ process_run :: proc(argv: []string, on_line: proc(p: ^Process, line: string) = n
 		desc.stdout = w
 	}
 	if len(stdin) > 0 {
-		r, w, perr := os.pipe()
-		if perr == nil {
-			// it fits into the empty pipe, so this doesn't wait for a reader
+		// A socket, not a pipe: it may be a password, and any program of the user
+		// could open a pipe through /proc/<pid>/fd. Sockets can't be opened there.
+		ends: [2]linux.Fd
+		if linux.socketpair(.UNIX, .STREAM, .HOPOPT, &ends) == nil {
+			for fd in ends do posix.fcntl(posix.FD(fd), .SETFD, i32(1)) // FD_CLOEXEC
+			// it fits into the socket's buffer, so this doesn't wait for a reader
 			sent := false
 			if len(stdin) <= 4096 {
-				n, werr := linux.write(linux.Fd(os.fd(w)), stdin)
+				n, werr := linux.send(ends[1], stdin, {.NOSIGNAL})
 				sent = werr == nil && n == len(stdin)
 			}
-			os.close(w)
-			if sent do desc.stdin = r
-			else do os.close(r)
+			linux.close(ends[1])
+			if sent do desc.stdin = os.new_file(uintptr(ends[0]), "stdin")
+			else do linux.close(ends[0])
 		}
 		if desc.stdin == nil {
 			if wr != nil do os.close(wr)
@@ -258,16 +263,29 @@ read_file :: proc(path: string, allocator := context.temp_allocator) -> string {
 
 // Connects a blocking, close-on-exec unix stream socket.
 unix_connect :: proc(path: string) -> (linux.Fd, bool) {
+	fd, err := unix_connect_timeout(path, 0)
+	return fd, err == nil
+}
+
+// The same, but connecting (.EAGAIN) and each read or write fail after that
+// long. 0: never.
+unix_connect_timeout :: proc(path: string, timeout: time.Duration) -> (linux.Fd, linux.Errno) {
 	addr := linux.Sock_Addr_Un{sun_family = .UNIX}
-	if len(path) >= len(addr.sun_path) do return -1, false
+	if len(path) >= len(addr.sun_path) do return -1, .ENAMETOOLONG
 	copy(addr.sun_path[:], path)
 	fd, err := linux.socket(.UNIX, .STREAM, {.CLOEXEC}, .HOPOPT)
-	if err != nil do return -1, false
-	if linux.connect(fd, &addr) != nil {
-		linux.close(fd)
-		return -1, false
+	if err != nil do return -1, err
+	if timeout > 0 {
+		tv := posix.timeval{tv_sec = posix.time_t(timeout / time.Second), tv_usec = posix.suseconds_t(timeout % time.Second / time.Microsecond)}
+		for opt in ([]posix.Sock_Option{.RCVTIMEO, .SNDTIMEO}) {
+			posix.setsockopt(posix.FD(fd), posix.SOL_SOCKET, opt, &tv, size_of(tv))
+		}
 	}
-	return fd, true
+	if err = linux.connect(fd, &addr); err != nil {
+		linux.close(fd)
+		return -1, err
+	}
+	return fd, nil
 }
 
 // Writes all of s to a socket (blocking). A closed peer is an error, not a
