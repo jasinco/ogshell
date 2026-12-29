@@ -44,13 +44,14 @@ Tested on niri. The toolkit should work on any compositor with `zwlr_layer_shell
 - meson, ninja and a C++ compiler, to build ThorVG
 - fcft (pulls in pixman, fontconfig, FreeType, HarfBuzz and utf8proc)
 - libsystemd (sd-bus, for D-Bus)
+- libpam (for `oglock`)
 - Fonts: `config.font` (default `CommitMonoAlt1,MartianMono Nerd Font Propo`). The icons are Nerd Font (Material Design) glyphs, so a Nerd Font must be installed. Install fonts for the fallbacks you want, e.g. noto-fonts-cjk and noto-fonts-emoji.
 - Run-time tools, only for the modules that use them: `pactl` (audio, PipeWire or PulseAudio), `ip` (system info), `curl` (weather). D-Bus services used when present: NetworkManager, UPower, BlueZ, logind (brightness), power-profiles-daemon, MPRIS players, StatusNotifierItem apps. Airplane mode uses `/dev/rfkill` (writable by logged-in users on most distributions).
 
 On Arch:
 
 ```sh
-sudo pacman -S wayland libxkbcommon fcft systemd-libs noto-fonts noto-fonts-cjk noto-fonts-emoji meson ninja gcc \
+sudo pacman -S wayland libxkbcommon fcft systemd-libs pam noto-fonts noto-fonts-cjk noto-fonts-emoji meson ninja gcc \
   libpulse networkmanager iproute2 curl upower bluez
 ```
 
@@ -234,6 +235,28 @@ programs use `$TERMINAL`, or the first known terminal that is installed.
 
 Tests: `odin test launcher`.
 
+## The screen locker
+
+`oglock` locks the screen through `ext-session-lock-v1` and checks your password with PAM. It returns once the screen is really locked, so it can be used before suspending, and stays in the background until you unlock.
+
+```sh
+./oglock --check    # first: does it accept your password? Doesn't lock anything
+./oglock            # lock
+./oglock msg locked # "yes" or "no" (from another terminal or over ssh)
+```
+
+Configure it in `cmd/oglock/config.odin` (wallpaper: PNG or SVG; colours, fonts, clock, PAM services). Keys: Enter submits, Esc or Ctrl+U clears, and Esc also gives up on a check that hangs.
+
+How it keeps the screen locked:
+
+- The compositor does the locking. If `oglock` dies, the session stays locked and shows nothing of your windows. Only a password that PAM accepted unlocks it.
+- A small supervisor process starts the locker again if it crashes.
+- If you `kill` it, nobody is left to ask for the password. From another TTY (Ctrl+Alt+F3), start a new one: `WAYLAND_DISPLAY=wayland-1 XDG_RUNTIME_DIR=/run/user/$UID ./oglock`, with the names of your session. It takes over the lock.
+- It refuses to lock if no PAM service from the config exists, because then no password would work. It uses `/etc/pam.d/oglock` if you make one, else swaylock's.
+- Each password is checked by a short-lived helper process, and is erased from memory as soon as it was handed over. Other programs of yours can't read the locker's memory, and it leaves no core dumps.
+
+PAM counts wrong passwords: with `pam_faillock`'s defaults, three lock the account for ten minutes, for `sudo` as well. The locker shows PAM's message then.
+
 ## Writing a shell with `shell/`
 
 A shell is a `Config` of callbacks. Everything runs on one thread; draw procs are immediate-mode microui code that runs whenever the window redraws.
@@ -283,6 +306,7 @@ main :: proc() {
 | **Text** (`text.odin`) | `font_create(pattern, size)` returns a `mu.Font` to pass to widgets or set as `ctx.style.font`. Fonts are created per output scale on demand. `text_width`, `text_height` in logical px. |
 | **Widgets** (`widgets.odin`) | `label`, `button` (returns which mouse buttons clicked it; a stable `id` keeps it the same widget while its text changes), `hovered`, `center`, and `row` / `row_label` / `row_button` / `row_slot` / `row_remaining` for bars that fill from both ends. All of microui's own widgets work too. |
 | **Animation** (`anim.odin`) | `enter_ms`, `exit_ms` and `slide` in `Window_Desc` fade a window in and out. In a draw callback, `animate(ctx, id, target)` and `animate_color` return a value that eases to its target; `fade(ctx, rect, alpha)` sets the opacity of a part. `set_animation_scale(0)` or `SHELL_ANIMATION=0` turns it all off, `2` is half speed. Frames follow the compositor's frame callbacks, and only while something moves. |
+| **Locking** (`lock.odin`) | `session_lock(Lock_Desc)` locks the session and opens a window on every output, later ones included; `session_unlock`, `session_locked`. `shell/pam` checks passwords: `pam.verify(service, password, done)`. `window_set_backdrop` puts a picture behind a lock window; `caps_lock()` and `keyboard_layout()` for its indicators. |
 | **Sources** (`sources.odin`) | `timer_start(interval, cb, align, repeat)` / `timer_stop`; `process_run(argv, on_line, on_exit)` streams stdout lines (pidfd-reaped, no zombies); `exec(argv...)`, `exec_shell(cmdline)`, `process_kill`; `read_file` for `/proc` and `/sys`; `unix_connect`, `write_all`, `Line_Reader` for socket protocols. |
 | **IPC** (`ipc.odin`) | `$XDG_RUNTIME_DIR/<app_id>.sock`. One request per connection: arguments joined by tabs, then a newline; the reply is the handler's return value. A second instance refuses to start while one is running. |
 | **niri** (`shell/niri`) | `start(changed)` subscribes to niri's event stream. `state` holds `workspaces`, `windows`, `focused_window`, `keyboard_layouts` and `overview_open`, all kept current. Queries: `workspaces_on(output)`, `workspace(id)`, `window(id)`, `focused_window()`, `window_output(w)`, `keyboard_layout()`. Actions: `action(json)`, `focus_workspace`, `focus_workspace_up`/`down`, `focus_window`, `toggle_overview`, `spawn`. |
@@ -308,6 +332,7 @@ cmd/ogbar/                                 the ashell-style bar
   extras.odin                              updates, custom modules, strftime
 cmd/minibar/main.odin                      the small example bar
 cmd/oglaunch/main.odin                     the launcher as a program
+cmd/oglock/                                the screen locker: main (processes), ui, config
 launcher/                                  the launcher, shared by all three
   launcher.odin                            the window, keys and drawing
   items.odin                               items, levels, searching, running an item
@@ -327,6 +352,8 @@ shell/                                     the toolkit (package shell)
   image.odin                               images (SVG, PNG, raw ARGB), icon-theme lookup
   sources.odin                             timers, processes, files, unix sockets
   ipc.odin                                 the `<app> msg` socket
+  lock.odin                                session lock
+shell/pam/pam.odin                         checking the password, in a helper process
 shell/dbus/dbus.odin                       D-Bus on sd-bus: calls, properties, signals, serving objects
 shell/niri/niri.odin                       niri IPC: workspaces, windows, layouts, screencasts
 shell/audio/audio.odin                     sinks/sources/volume/recording apps (pactl)
@@ -477,6 +504,16 @@ cd protocols/zwpii
 cd ../.. && odin check protocols/zwpii -no-entry-point
 ```
 
+### ext-session-lock (no fixes needed)
+
+```sh
+curl -fsSL -o protocols/ext-session-lock-v1.xml \
+  https://gitlab.freedesktop.org/wayland/wayland-protocols/-/raw/main/staging/ext-session-lock/ext-session-lock-v1.xml
+cd protocols/extlock
+/tmp/wl-scanner ../ext-session-lock-v1.xml session_lock.odin extlock false false ../../deps/odin-wayland
+cd ../.. && odin check protocols/extlock -no-entry-point
+```
+
 ### text-input (no fixes needed)
 
 ```sh
@@ -553,6 +590,7 @@ The ashell-style bar runs more services (D-Bus on two buses, NetworkManager, UPo
 
 ## Known limitations / TODO
 
+- `oglock`: dead keys and compose sequences don't work (as everywhere in the toolkit), so a password that needs them can't be typed. Only one password prompt per attempt (no one-time codes), no fingerprint. `loginctl unlock-session` doesn't unlock it.
 - Popups (`popup_open`) fade in but not out. A dismissed notification disappears at once, because its data is gone; the others then close the gap.
 - Input methods don't get the text around the caret, so features that rewrite already finished text don't work.
 - The launcher shows at most 5000 items per folder.

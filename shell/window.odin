@@ -13,6 +13,7 @@ import mu "vendor:microui"
 import wl "../deps/odin-wayland"
 import wp "../deps/odin-wayland/wp"
 import xdg "../deps/odin-wayland/xdg"
+import "../protocols/extlock"
 import wlr "../protocols/wlr"
 import wpfs "../protocols/wpfs"
 import zwpii "../protocols/zwpii"
@@ -76,11 +77,12 @@ Window :: struct {
 	parent:        ^Window,
 	popups:        [dynamic]^Window,
 
-	kind:          enum {Layer, Popup},
+	kind:          enum {Layer, Popup, Lock},
 	surface:       ^wl.surface,
 	layer_surface: ^wlr.layer_surface_v1,
 	xdg_surface:   ^xdg.surface,
 	popup:         ^xdg.popup,
+	lock_surface:  ^extlock.session_lock_surface_v1,
 	viewport:      ^wp.viewport,
 	frac:          ^wpfs.fractional_scale_v1,
 	scale120:      u32,
@@ -89,7 +91,9 @@ Window :: struct {
 
 	inhibitor:     ^zwpii.idle_inhibitor_v1,
 	menu:          bool,    // opened with menu_open
-	panel:         mu.Rect, // a menu's panel; clicks outside close it
+	panel:         mu.Rect, // a menu's panel; clicks outside close it. A lock's drawing area.
+
+	backdrop:      Backdrop,
 
 	configured:    bool,
 	dirty:         bool,
@@ -140,7 +144,7 @@ window_update :: proc(w: ^Window) {
 		}
 		layer_apply(w)
 		wl.surface_commit(w.surface)
-	case .Popup:
+	case .Popup, .Lock:
 	}
 	w.dirty = true
 }
@@ -226,6 +230,8 @@ window_destroy_surface :: proc(w: ^Window) {
 	if w.popup != nil do xdg.popup_destroy(w.popup)
 	if w.xdg_surface != nil do xdg.surface_destroy(w.xdg_surface)
 	if w.layer_surface != nil do wlr.layer_surface_v1_destroy(w.layer_surface)
+	if w.lock_surface != nil do extlock.session_lock_surface_v1_destroy(w.lock_surface)
+	w.lock_surface = nil
 	if w.viewport != nil do wp.viewport_destroy(w.viewport)
 	if w.frac != nil do wpfs.fractional_scale_v1_destroy(w.frac)
 	wl.surface_destroy(w.surface)
@@ -287,6 +293,17 @@ menu_open :: proc(output: ^Output, desc: Window_Desc, backdrop: u8 = 64) -> ^Win
 	return w
 }
 
+// Shows a picture (PNG or SVG) behind a lock window, or a menu, instead of its
+// plain background: scaled to cover it, with `dim` painted over. It is loaded
+// at the next frame, once per window and size, not kept in memory full-size.
+window_set_backdrop :: proc(w: ^Window, path: string, dim: mu.Color = {}) {
+	delete(w.backdrop.path)
+	w.backdrop.path = strings.clone(path)
+	w.backdrop.dim = dim
+	w.backdrop.w = 0
+	w.dirty = true
+}
+
 // Places a menu's panel: `width` wide, `height` tall, horizontally centred
 // on `x` (clamped to the screen), `y` from the top. Draws its background and
 // remembers it for outside clicks. Returns the panel rect.
@@ -333,6 +350,8 @@ window_free :: proc(w: ^Window) {
 	delete(w.events)
 	delete(w.anims)
 	delete(w.fades)
+	delete(w.backdrop.pixels)
+	delete(w.backdrop.path)
 	textedit.destroy(&w.ui.textbox_state)
 	free(w.ui)
 	free(w)
@@ -464,12 +483,12 @@ window_draw :: proc(w: ^Window) -> bool {
 		if level < 1 do w.animating = true
 	}
 	// a menu whose backdrop and panel stay put changed only inside the panel
-	old_inner := w.last.inner if w.last != nil else {}
-	same := w.menu && w.last != nil && w.last.w == pw && w.last.h == ph && w.level == level
+	old_inner, old_backdrop := w.last.inner if w.last != nil else {}, w.last.backdrop if w.last != nil else 0
+	same := w.panel.w > 0 && w.last != nil && w.last.w == pw && w.last.h == ph && w.level == level
 	w.level = level
 	render(w, b)
 	damage := Px_Rect{0, 0, pw, ph}
-	if same && b.inner == old_inner && b.inner != {} do damage = b.inner
+	if same && b.inner == old_inner && b.backdrop == old_backdrop && b.inner != {} do damage = b.inner
 	if profile.on {
 		profile.frames += 1
 		profile.ui += time.tick_diff(t0, t1)
@@ -489,8 +508,15 @@ window_draw :: proc(w: ^Window) -> bool {
 	return true
 }
 
+// For tests: write every frame to this file, e.g. where the compositor refuses
+// screenshots because the session is locked. Only when built with it.
+@(private) DUMP_FRAME :: #config(SHELL_DUMP_FRAME, "")
+
 @(private)
 window_commit :: proc(w: ^Window, b: ^Buffer, d: Px_Rect) {
+	when DUMP_FRAME != "" { // as a PPM header and BGRX pixels
+		_ = os.write_entire_file(DUMP_FRAME, fmt.tprintf("%d %d\n%s", b.w, b.h, string((cast([^]u8)raw_data(b.pixels))[:len(b.pixels) * 4])))
+	}
 	wl.surface_attach(w.surface, b.wl_buf, 0, 0)
 	wl.surface_damage_buffer(w.surface, d.x0, d.y0, d.x1 - d.x0, d.y1 - d.y0)
 	wl.surface_commit(w.surface)
@@ -555,6 +581,7 @@ Buffer :: struct {
 	// for menus: the panel's pixels, and the colour everywhere else
 	inner:    Px_Rect,
 	outer:    u32,
+	backdrop: u32, // the same for a picture: its generation
 	reusable: bool, // the pixels outside `inner` are still `outer`
 }
 

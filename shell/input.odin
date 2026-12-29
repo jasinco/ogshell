@@ -1,5 +1,6 @@
 package shell
 
+import "core:mem"
 import "core:sys/linux"
 import "core:time"
 
@@ -45,7 +46,8 @@ Seat :: struct {
 	xkb_ctx:       ^xkb.Context,
 	keymap:        ^xkb.Keymap,
 	state:         ^xkb.State,
-	ctrl, shift, alt, logo: bool,
+	ctrl, shift, alt, logo, caps: bool,
+	layout:        u32,
 
 	repeat_rate:   i32, // keys per second, 0 = off
 	repeat_delay:  i32, // ms
@@ -317,6 +319,10 @@ keyboard_modifiers :: proc "c" (data: rawptr, k: ^wl.keyboard, serial, depressed
 	ctrl, shift, alt := active(s.state, xkb.MOD_CTRL), active(s.state, xkb.MOD_SHIFT), active(s.state, xkb.MOD_ALT)
 	s.logo = active(s.state, xkb.MOD_LOGO)
 	w := s.kb_focus
+	caps := active(s.state, xkb.MOD_CAPS)
+	layout := xkb.state_serialize_layout(s.state, xkb.STATE_LAYOUT_EFFECTIVE)
+	if caps != s.caps || layout != s.layout do window_redraw(w)
+	s.caps, s.layout = caps, layout
 	if ctrl != s.ctrl   do push_event(w, {kind = .Key_Down if ctrl else .Key_Up, key = .CTRL})
 	if shift != s.shift do push_event(w, {kind = .Key_Down if shift else .Key_Up, key = .SHIFT})
 	if alt != s.alt     do push_event(w, {kind = .Key_Down if alt else .Key_Up, key = .ALT})
@@ -334,6 +340,16 @@ keyboard_listener := wl.keyboard_listener {
 	key         = keyboard_key,
 	modifiers   = keyboard_modifiers,
 	repeat_info = keyboard_repeat_info,
+}
+
+caps_lock :: proc() -> bool {return S.seat.caps}
+
+// The active keyboard layout, e.g. "English (US)", if there are several to
+// choose from; else "".
+keyboard_layout :: proc() -> string {
+	k := S.seat.keymap
+	if k == nil || xkb.keymap_num_layouts(k) < 2 do return ""
+	return string(xkb.keymap_layout_get_name(k, S.seat.layout))
 }
 
 // One press/release (or repeat) of evdev `key`: the window's hook first,
@@ -354,6 +370,7 @@ key_event :: proc(key: u32, pressed, repeat: bool) {
 	}
 
 	buf: [16]u8
+	defer if w.kind == .Lock do mem.zero_explicit(&buf[0], len(buf)) // part of a password
 	n := int(xkb.state_key_get_utf8(s.state, code, &buf[0], len(buf)))
 	n = clamp(n, 0, len(buf) - 1)
 

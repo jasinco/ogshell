@@ -38,6 +38,7 @@ import tvg "../bindings/thorvg"
 import wl "../deps/odin-wayland"
 import wp "../deps/odin-wayland/wp"
 import xdg "../deps/odin-wayland/xdg"
+import "../protocols/extlock"
 import wlr "../protocols/wlr"
 import wpcs "../protocols/wpcs"
 import wpfs "../protocols/wpfs"
@@ -56,8 +57,9 @@ Config :: struct {
 	// Called before an output goes away. Windows on it are closed for you.
 	output_removed: proc(o: ^Output),
 	// `<app> msg a b c` calls this with {"a", "b", "c"}; the result is
-	// printed by the client. Built in: "quit", "ping".
+	// printed by the client. Built in: "quit" (unless no_quit), "ping".
 	ipc:            proc(args: []string) -> string,
+	no_quit:        bool,
 	// Called once when the loop ends.
 	shutdown:       proc(),
 }
@@ -88,6 +90,8 @@ Shell :: struct {
 	cursor_mgr:   ^wpcs.cursor_shape_manager_v1,
 	idle_mgr:     ^zwpii.idle_inhibit_manager_v1,
 	text_input_mgr: ^zwpti.text_input_manager_v3,
+	lock_mgr:     ^extlock.session_lock_manager_v1,
+	lock:         Lock,
 
 	seat:         Seat,
 	outputs:      [dynamic]^Output,
@@ -180,6 +184,8 @@ registry_global :: proc "c" (data: rawptr, reg: ^wl.registry, name: u32, iface: 
 		S.idle_mgr = cast(^zwpii.idle_inhibit_manager_v1)wl.registry_bind(reg, name, &zwpii.idle_inhibit_manager_v1_interface, 1)
 	case zwpti.text_input_manager_v3_interface.name:
 		S.text_input_mgr = cast(^zwpti.text_input_manager_v3)wl.registry_bind(reg, name, &zwpti.text_input_manager_v3_interface, 1)
+	case extlock.session_lock_manager_v1_interface.name:
+		S.lock_mgr = cast(^extlock.session_lock_manager_v1)wl.registry_bind(reg, name, &extlock.session_lock_manager_v1_interface, 1)
 	case wpcs.cursor_shape_manager_v1_interface.name:
 		S.cursor_mgr = cast(^wpcs.cursor_shape_manager_v1)wl.registry_bind(reg, name, &wpcs.cursor_shape_manager_v1_interface, 1)
 	}
@@ -211,8 +217,8 @@ wm_base_listener := xdg.wm_base_listener {
 // Run
 // ---------------------------------------------------------------------------
 
-// Runs the shell until quit() or the compositor goes away. Returns an exit
-// code. If the program was started as `<app> msg ...`, acts as the IPC client.
+// Runs the shell until quit() (0) or the compositor goes away (1). Returns an
+// exit code. If the program was started as `<app> msg ...`, acts as the IPC client.
 run :: proc(cfg: Config) -> int {
 	S.cfg = cfg
 	S.ctx = context
@@ -237,11 +243,12 @@ run :: proc(cfg: Config) -> int {
 	wl.display_roundtrip(S.display)
 
 	loop()
+	lost := S.running // not quit(): the compositor went away, or cut us off
 	exit_drain()
 
 	if S.cfg.shutdown != nil do S.cfg.shutdown()
 	cleanup()
-	return 0
+	return 1 if lost else 0
 }
 
 // SIGTERM, SIGINT and SIGHUP end the loop, so cleanup runs and helper

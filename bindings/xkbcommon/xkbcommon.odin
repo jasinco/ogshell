@@ -20,6 +20,9 @@ MOD_SHIFT :: "Shift"
 MOD_CTRL  :: "Control"
 MOD_ALT   :: "Mod1"
 MOD_LOGO  :: "Mod4"
+MOD_CAPS  :: "Lock"
+
+STATE_LAYOUT_EFFECTIVE :: 1 << 7
 
 // A few keysyms (xkbcommon-keysyms.h)
 KEY_BackSpace :: Keysym(0xff08)
@@ -47,11 +50,15 @@ foreign lib {
 	keymap_unref           :: proc(keymap: ^Keymap) ---
 	keymap_key_repeats     :: proc(keymap: ^Keymap, key: Keycode) -> c.int ---
 
+	keymap_num_layouts     :: proc(keymap: ^Keymap) -> u32 ---
+	keymap_layout_get_name :: proc(keymap: ^Keymap, idx: u32) -> cstring ---
+
 	state_new   :: proc(keymap: ^Keymap) -> ^State ---
 	state_unref :: proc(state: ^State) ---
 	state_update_mask :: proc(state: ^State, depressed, latched, locked, depressed_layout, latched_layout, locked_layout: u32) -> c.int ---
 	state_key_get_one_sym :: proc(state: ^State, key: Keycode) -> Keysym ---
 	// Returns the length the string needs (without NUL); writes at most size bytes.
 	state_key_get_utf8 :: proc(state: ^State, key: Keycode, buffer: [^]u8, size: c.size_t) -> c.int ---
+	state_serialize_layout :: proc(state: ^State, components: c.int) -> u32 ---
 	state_mod_name_is_active :: proc(state: ^State, name: cstring, type: c.int) -> c.int ---
 }

@@ -72,6 +72,7 @@ output_done :: proc "c" (data: rawptr, out: ^wl.output) {
 	if o.announced || o.dead do return
 	o.announced = true
 	if S.cfg.output_added != nil do S.cfg.output_added(o)
+	lock_window(o)
 }
 @(private)
 output_scale :: proc "c" (data: rawptr, out: ^wl.output, factor: i32) {

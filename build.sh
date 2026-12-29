@@ -20,7 +20,7 @@ if [ ! -f build/thorvg/src/libthorvg-1.a ]; then
 	ninja -C build/thorvg
 fi
 
-APPS="ogbar minibar oglaunch"
+APPS="ogbar minibar oglaunch oglock"
 mode=release
 case "${1:-}" in debug|run) mode=$1; shift ;; esac
 flags=-o:speed

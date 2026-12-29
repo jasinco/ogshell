@@ -79,7 +79,7 @@ Process :: struct {
 // Runs argv[0] (looked up in PATH) and streams its stdout line by line.
 // Pass nil for on_line to ignore the output. The Process is freed after
 // on_exit returns. dir: working directory ("" = ours).
-process_run :: proc(argv: []string, on_line: proc(p: ^Process, line: string) = nil, on_exit: proc(p: ^Process, code: int) = nil, user: rawptr = nil, dir := "") -> ^Process {
+process_run :: proc(argv: []string, on_line: proc(p: ^Process, line: string) = nil, on_exit: proc(p: ^Process, code: int) = nil, user: rawptr = nil, dir := "", stdin: []u8 = nil) -> ^Process {
 	p := new(Process)
 	p^ = {on_line = on_line, on_exit = on_exit, user = user}
 
@@ -94,8 +94,29 @@ process_run :: proc(argv: []string, on_line: proc(p: ^Process, line: string) = n
 		p.out, wr = r, w
 		desc.stdout = w
 	}
+	if len(stdin) > 0 {
+		r, w, perr := os.pipe()
+		if perr == nil {
+			// it fits into the empty pipe, so this doesn't wait for a reader
+			sent := false
+			if len(stdin) <= 4096 {
+				n, werr := linux.write(linux.Fd(os.fd(w)), stdin)
+				sent = werr == nil && n == len(stdin)
+			}
+			os.close(w)
+			if sent do desc.stdin = r
+			else do os.close(r)
+		}
+		if desc.stdin == nil {
+			if wr != nil do os.close(wr)
+			if p.out != nil do os.close(p.out)
+			free(p)
+			return nil
+		}
+	}
 	h, err := os.process_start(desc)
 	if wr != nil do os.close(wr)
+	if desc.stdin != nil do os.close(desc.stdin)
 	if err != nil {
 		fmt.eprintfln("shell: cannot run %v: %v", argv, err)
 		if p.out != nil do os.close(p.out)
@@ -201,11 +222,13 @@ process_readable :: proc(w: ^Watch, rev: linux.Fd_Poll_Events) {
 @(private)
 process_exited :: proc(w: ^Watch, rev: linux.Fd_Poll_Events) {
 	p := cast(^Process)w.user
-	state, _ := os.process_wait(p.handle, 0) // reaps; closes the pidfd
+	state, err := os.process_wait(p.handle, 0) // reaps; closes the pidfd
 	unwatch(p.pid_watch)
 	p.pid_watch = nil
 	p.exited = true
 	p.code = state.exit_code
+	if state.signal != 0 do p.code = 128 + state.signal // as in the shell
+	if err != nil || !state.exited do p.code = -1 // unknown, which is not success
 	process_finish(p)
 }
 

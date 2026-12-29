@@ -116,6 +116,7 @@ ipc_handle :: proc(args: []string) -> string {
 	if len(args) == 0 || (len(args) == 1 && args[0] == "") do return "error: empty request"
 	switch args[0] {
 	case "quit":
+		if S.cfg.no_quit do return "error: not allowed"
 		quit()
 		return "ok"
 	case "ping":

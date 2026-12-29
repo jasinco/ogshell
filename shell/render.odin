@@ -9,6 +9,7 @@ package shell
 // So text is never drawn over shapes of a higher layer.
 
 import "core:math"
+import "core:strings"
 
 import mu "vendor:microui"
 
@@ -165,7 +166,50 @@ draw_text_item :: proc(f: ^Frame, t: Text_Item) {
 }
 
 @(private)
+Backdrop :: struct {
+	path:   string,
+	dim:    mu.Color,
+	pixels: []u32, // scaled to the buffer's size; empty if it can't be loaded
+	w, h:   i32,   // that size; 0 = not loaded yet
+	gen:    u32,   // changes with the pixels
+}
+
+@(private)
+backdrop_prepare :: proc(w: ^Window, bw, bh: i32) {
+	d := &w.backdrop
+	if d.path == "" || (d.w == bw && d.h == bh) do return
+	delete(d.pixels)
+	d.pixels, d.w, d.h = nil, bw, bh
+	d.gen += 1
+	if !image_file_ok(d.path, MAX_IMAGE_BYTES, MAX_IMAGE_PIXELS) do return
+	pic := tvg.picture_new()
+	iw, ih: f32
+	if tvg.picture_load(pic, strings.clone_to_cstring(d.path, context.temp_allocator)) != .SUCCESS ||
+	   tvg.picture_get_size(pic, &iw, &ih) != .SUCCESS || iw <= 0 || ih <= 0 {
+		tvg.paint_unref(pic, true)
+		return
+	}
+	d.pixels = make([]u32, int(bw) * int(bh))
+	bg := premultiply({w.background.r, w.background.g, w.background.b, 255})
+	for &p in d.pixels do p = bg
+	s := max(f32(bw) / iw, f32(bh) / ih)
+	tvg.picture_set_size(pic, iw * s, ih * s)
+	tvg.paint_translate(pic, (f32(bw) - iw * s) / 2, (f32(bh) - ih * s) / 2)
+	scene := tvg.scene_new()
+	tvg.scene_add(scene, pic)
+	if d.dim.a > 0 do tvg.scene_add(scene, rect_shape(0, 0, f32(bw), f32(bh), 0, d.dim))
+	c := S.canvas
+	tvg.swcanvas_set_target(c, raw_data(d.pixels), u32(bw), u32(bw), u32(bh), .ARGB8888)
+	tvg.canvas_add(c, scene)
+	tvg.canvas_update(c)
+	tvg.canvas_draw(c, false)
+	tvg.canvas_sync(c)
+	tvg.canvas_remove(c, nil)
+}
+
+@(private)
 render :: proc(w: ^Window, b: ^Buffer) {
+	if w.panel.w > 0 do backdrop_prepare(w, b.w, b.h) // before set_target: it draws elsewhere
 	tvg.swcanvas_set_target(S.canvas, raw_data(b.pixels), u32(b.w), u32(b.w), u32(b.h), .ARGB8888)
 
 	f := Frame{win = w, buf = b, scale = w.scale, clip = UNCLIPPED, radius = w.widget_radius}
@@ -179,18 +223,26 @@ render :: proc(w: ^Window, b: ^Buffer) {
 		for i in 0 ..< 2 do f.offset[i] = i32(math.round(f32(w.slide[i]) * w.scale * (1 - w.level)))
 	}
 	all := Px_Rect{0, 0, b.w, b.h}
-	menu := w.menu && w.panel.w > 0
-	if menu {
+	part := w.panel.w > 0 && (w.menu || w.kind == .Lock)
+	if part {
 		inner := px_rect(w.panel, w.scale, f.offset, b.w, b.h)
 		outer := premultiply(w.background, w.level)
-		if !b.reusable || b.outer != outer || b.inner != inner do fill_outside(b, inner, outer)
-		b.inner, b.outer, b.reusable = inner, outer, true
-		fill_rect(b, inner, premultiply(w.background)) // faded below, with the panel
+		bd := &w.backdrop
+		if !b.reusable || b.outer != outer || b.inner != inner || b.backdrop != bd.gen {
+			if bd.w > 0 && len(bd.pixels) > 0 do copy(b.pixels, bd.pixels)
+			else do fill_outside(b, inner, outer)
+		}
+		b.inner, b.outer, b.reusable, b.backdrop = inner, outer, true, bd.gen
+		if bd.w > 0 && len(bd.pixels) > 0 {
+			for y in inner.y0 ..< inner.y1 do copy(b.pixels[y * b.w + inner.x0:][:inner.x1 - inner.x0], bd.pixels[y * b.w + inner.x0:])
+		} else {
+			fill_rect(b, inner, premultiply(w.background)) // faded below, with the panel
+		}
 	} else {
 		b.inner, b.reusable = {}, false
 		fill_rect(b, all, premultiply(w.background) if w.corner_radius <= 0 else 0)
 	}
-	if !menu && w.background.a != 0 && w.corner_radius > 0 {
+	if !part && w.background.a != 0 && w.corner_radius > 0 {
 		tvg.scene_add(layer_root(&f), rect_shape(0, 0, f32(w.size[0]), f32(w.size[1]), w.corner_radius, w.background))
 	}
 
@@ -237,5 +289,5 @@ render :: proc(w: ^Window, b: ^Buffer) {
 	for fd in w.fades {
 		pixels_scale(b, b, px_rect(fd.rect, w.scale, f.offset, b.w, b.h), fade_factor(fd.alpha))
 	}
-	if w.level < 1 do pixels_scale(b, b, b.inner if menu else all, fade_factor(w.level))
+	if w.level < 1 do pixels_scale(b, b, b.inner if part else all, fade_factor(w.level))
 }
