@@ -603,3 +603,7 @@ The ashell-style bar runs more services (D-Bus on two buses, NetworkManager, UPo
 - Audio goes through `pactl` child processes instead of the native PulseAudio/PipeWire API, so each audio change starts a process (sliders are rate-limited to one change per 60 ms).
 - New Wi-Fi networks get a password only (WPA/WPA2/WPA3 personal); enterprise networks (802.1X, e.g. eduroam) need a saved connection made elsewhere, or a `wifi_more_cmd`.
 - Camera detection only sees processes of your own user.
+
+## License
+
+MIT, see [LICENSE](LICENSE). The protocol files in `protocols/` and the submodules in `deps/` have licenses of their own.
