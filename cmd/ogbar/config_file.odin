@@ -1,11 +1,11 @@
 package ogbar
 
 // ~/.config/ogbar/config.dln: colours and display options, in DeLiN
-// (../../delin). It overrides the defaults in config.odin and is applied again
+// (../../deps/odin_delin). It overrides the defaults in config.odin and is applied again
 // when it is saved, or by `ogbar msg reload`. `ogbar --print-config` prints one
 // with everything in it.
 //
-// settings() lists every setting once; the same list reads and prints.
+// settings_list() lists every setting once; the same list reads and prints.
 
 import "base:intrinsics"
 import "core:fmt"
@@ -19,7 +19,7 @@ import "core:time"
 
 import mu "vendor:microui"
 
-import "../../delin"
+import delin "../../deps/odin_delin"
 import "../../shell"
 
 CONFIG_NAME :: "config.dln"

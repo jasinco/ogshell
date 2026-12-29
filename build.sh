@@ -7,6 +7,8 @@
 set -e
 cd "$(dirname "$0")"
 
+[ -f deps/odin_delin/delin.odin ] || git submodule update --init deps/odin_delin
+
 if [ ! -f build/thorvg/src/libthorvg-1.a ]; then
 	git submodule update --init deps/thorvg deps/odin-wayland
 	# CPU engine + C API only: svg + png loaders (icons; text is fcft's job),

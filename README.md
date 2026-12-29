@@ -359,7 +359,6 @@ cmd/ogbar/                                 the ashell-style bar
 cmd/minibar/main.odin                      the small example bar
 cmd/oglaunch/main.odin                     the launcher as a program
 cmd/oglock/                                the screen locker: main (processes), ui, config
-delin/                                     parser for DeLiN (.dln) files
 launcher/                                  the launcher, shared by all three
   launcher.odin                            the window, keys and drawing
   items.odin                               items, levels, searching, running an item
@@ -400,6 +399,7 @@ bindings/pixman/pixman.odin                HAND-WRITTEN minimal pixman bindings
 bindings/xkbcommon/xkbcommon.odin          HAND-WRITTEN minimal xkbcommon bindings
 bindings/sdbus/sdbus.odin                  HAND-WRITTEN sd-bus bindings (non-variadic API only)
 deps/odin-wayland/                         submodule: yasinkaraaslan/odin-wayland
+deps/odin_delin/                           submodule: jasinco/odin_delin, the parser for config.dln
 deps/thorvg/                               submodule: thorvg/thorvg (tag v1.1.4)
 build/thorvg/                              ThorVG build output (gitignored)
 protocols/wlr-layer-shell-unstable-v1.xml  protocol XML from wlr-protocols

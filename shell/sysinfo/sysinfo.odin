@@ -4,7 +4,7 @@
 //   sysinfo.start(5 * time.Second)
 //   sysinfo.state.cpu    // 0..1
 //   sysinfo.state.cores  // the same per core
-package sysinfo
+package shell_sysinfo // core:sys/info is already "sysinfo"
 
 import "core:os"
 import "core:strconv"

@@ -1,4 +1,4 @@
-package sysinfo
+package shell_sysinfo
 
 import "core:testing"
 
