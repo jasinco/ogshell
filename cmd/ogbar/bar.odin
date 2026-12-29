@@ -217,8 +217,9 @@ ws_buttons :: proc(s: ^Strip, output: string, output_index: int) {
 		if name == "" do name = fmt.tprint(ws.idx)
 		fg := theme.danger if ws.is_urgent else theme.primary_text if ws.is_active else theme.text
 		// the active one is wider, like ashell
-		pad: i32 = 12 if ws.is_active else 7
-		c := item_button(s, name, fg, fmt.tprintf("ws%d", ws.id), active = ws.is_active, fill = color if ws.is_active else {}, pad = pad)
+		id := fmt.tprintf("ws%d", ws.id)
+		pad := i32(shell.animate(s.ctx, fmt.tprintf("%s-pad", id), 12 if ws.is_active else 7, 160) + 0.5)
+		c := item_button(s, name, fg, id, active = ws.is_active, fill = color if ws.is_active else {}, pad = pad)
 		if .LEFT in c do niri.focus_workspace(ws.id)
 	}
 	if config.ws_filling && config.ws_max > n {

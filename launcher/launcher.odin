@@ -95,8 +95,8 @@ init :: proc(o: Options) {
 
 is_open :: proc() -> bool {return st.win != nil}
 
-close :: proc() {
-	if st.win != nil do shell.window_close(st.win)
+close :: proc(animated := true) {
+	if st.win != nil do shell.window_close(st.win, animated)
 }
 
 toggle :: proc(folder := "", query := "") -> bool {
@@ -133,6 +133,9 @@ open :: proc(folder := "", query := "") -> bool {
 		only_arrows_repeat = true,
 		keyboard      = .Exclusive,
 		widget_radius = 8,
+		enter_ms      = 120,
+		exit_ms       = 90,
+		slide         = {0, -10},
 		draw          = draw,
 		key           = on_key,
 		closed        = proc(w: ^shell.Window) {
@@ -260,6 +263,11 @@ draw :: proc(w: ^shell.Window, ctx: ^mu.Context) {
 	moved := ctx.mouse_pos != st.mouse && st.mouse != {}
 	st.mouse = ctx.mouse_pos
 
+	// the highlight glides to the selected row
+	if row := v.selected - v.scroll; n > 0 && row >= 0 && row < opts.rows {
+		y := shell.animate(ctx, "highlight", f32(row) * ROW_H, 90)
+		mu.draw_rect(ctx, {list.x, list.y + i32(y + 0.5), list.w, ROW_H - 2}, theme.selected)
+	}
 	for i in v.scroll ..< min(v.scroll + opts.rows, n) {
 		r := mu.Rect{list.x, list.y + i32(i - v.scroll) * ROW_H, list.w, ROW_H - 2}
 		if shell.hovered(ctx, r) {
@@ -271,7 +279,7 @@ draw :: proc(w: ^shell.Window, ctx: ^mu.Context) {
 				return
 			}
 		}
-		draw_row(ctx, r, row_item(v, i), i == v.selected)
+		draw_row(ctx, r, row_item(v, i))
 	}
 	if n == 0 {
 		msg := v.message if v.message != "" else "Working…" if v.loading else "Nothing here" if v.query_len == 0 else "No matches"
@@ -322,8 +330,7 @@ draw_field :: proc(ctx: ^mu.Context, r: mu.Rect) {
 }
 
 @(private)
-draw_row :: proc(ctx: ^mu.Context, r: mu.Rect, it: ^Item, selected: bool) {
-	if selected do mu.draw_rect(ctx, r, theme.selected)
+draw_row :: proc(ctx: ^mu.Context, r: mu.Rect, it: ^Item) {
 	draw_icon(ctx, {r.x + 8, r.y + (r.h - 28) / 2, 28, 28}, it)
 	tx := r.x + 46
 	tw := r.w - 46 - (28 if it.kind == .Folder else 8)

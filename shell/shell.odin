@@ -229,6 +229,7 @@ run :: proc(cfg: Config) -> int {
 	if !ipc_listen() do return 1
 	catch_signals()
 	profile_start()
+	anim_init()
 	S.running = true // before setup, which may already quit()
 	if S.cfg.setup != nil do S.cfg.setup()
 
@@ -236,6 +237,7 @@ run :: proc(cfg: Config) -> int {
 	wl.display_roundtrip(S.display)
 
 	loop()
+	exit_drain()
 
 	if S.cfg.shutdown != nil do S.cfg.shutdown()
 	cleanup()
@@ -304,7 +306,13 @@ loop :: proc() {
 
 	run: for S.running {
 		pending := false
+		wait := i32(-1)
 		for w in S.windows {
+			if w.exiting {
+				if w.dirty do w.dirty = !exit_draw(w)
+				if left := exit_left(w); left == 0 do exit_end(w)
+				else do wait = left if wait < 0 else min(wait, left)
+			}
 			if w.dead || !w.configured do continue
 			if w.settle && !w.dirty {
 				w.settle = false
@@ -335,7 +343,7 @@ loop :: proc() {
 			append(&fds, linux.Poll_Fd{fd = wt.fd if !wt.dead else -1, events = wt.events})
 		}
 
-		_, perr := linux.poll(fds[:], 0 if pending else -1)
+		_, perr := linux.poll(fds[:], 0 if pending else wait)
 		if perr != nil && perr != .EINTR {
 			wl.display_cancel_read(S.display)
 			break
@@ -357,12 +365,30 @@ loop :: proc() {
 	}
 }
 
+// Waits up to ms for the compositor, and handles what it sent; nothing else.
+@(private)
+wayland_wait :: proc(ms: i32) -> bool {
+	for wl.display_prepare_read(S.display) != 0 {
+		if wl.display_dispatch_pending(S.display) < 0 do return false
+	}
+	wl.display_flush(S.display)
+	fd := [1]linux.Poll_Fd{{fd = linux.Fd(wl.display_get_fd(S.display)), events = {.IN}}}
+	linux.poll(fd[:], ms)
+	if .IN in fd[0].revents {
+		if wl.display_read_events(S.display) < 0 do return false
+	} else {
+		wl.display_cancel_read(S.display)
+		if fd[0].revents & {.HUP, .ERR} != {} do return false
+	}
+	return wl.display_dispatch_pending(S.display) >= 0
+}
+
 // Free what callbacks closed during this iteration.
 @(private)
 reap :: proc() {
 	for i := len(S.windows) - 1; i >= 0; i -= 1 {
 		w := S.windows[i]
-		if !w.dead do continue
+		if !w.dead || w.exiting do continue
 		ordered_remove(&S.windows, i)
 		window_free(w)
 	}

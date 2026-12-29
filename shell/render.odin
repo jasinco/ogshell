@@ -32,7 +32,7 @@ Frame :: struct {
 	win:   ^Window,
 	buf:   ^Buffer,
 	scale: f32,
-	first: bool,      // first ThorVG pass clears the buffer
+	offset: [2]i32,   // device px, while the window slides in
 	dst:   ^px.Image, // pixman view of the same buffer, for text
 	root:  tvg.Paint, // current layer's ThorVG scene (nil = no shapes yet)
 	clip:  mu.Rect,   // for text; microui already clips rects itself
@@ -53,14 +53,12 @@ rect_shape :: proc(x, y, w, h, r: f32, col: mu.Color) -> tvg.Paint {
 @(private)
 flush_layer :: proc(f: ^Frame) {
 	c := S.canvas
-	if f.root != nil || f.first {
-		if f.root == nil do f.root = tvg.scene_new()
+	if f.root != nil {
 		tvg.canvas_add(c, f.root)
 		tvg.canvas_update(c)
-		tvg.canvas_draw(c, f.first) // clear only on the first pass; later passes paint over
+		tvg.canvas_draw(c, false)   // paint over: render() has filled the buffer
 		tvg.canvas_sync(c)
 		tvg.canvas_remove(c, nil)   // frees this layer's paints
-		f.first = false
 	}
 	f.root = nil
 
@@ -77,6 +75,7 @@ layer_root :: proc(f: ^Frame) -> tvg.Paint {
 	if f.root == nil {
 		f.root = tvg.scene_new()
 		tvg.paint_scale(f.root, f.scale) // shapes stay in logical px
+		if f.offset != {} do tvg.paint_translate(f.root, f32(f.offset.x), f32(f.offset.y))
 	}
 	return f.root
 }
@@ -129,10 +128,10 @@ draw_text_item :: proc(f: ^Frame, t: Text_Item) {
 	s := f.scale
 	// clip in device pixels
 	cr := t.clip
-	cx0 := max(i32(math.floor(f32(cr.x) * s)), 0)
-	cy0 := max(i32(math.floor(f32(cr.y) * s)), 0)
-	cx1 := min(i32(math.ceil(f32(cr.x + cr.w) * s)), f.buf.w)
-	cy1 := min(i32(math.ceil(f32(cr.y + cr.h) * s)), f.buf.h)
+	cx0 := max(i32(math.floor(f32(cr.x) * s)) + f.offset.x, 0)
+	cy0 := max(i32(math.floor(f32(cr.y) * s)) + f.offset.y, 0)
+	cx1 := min(i32(math.ceil(f32(cr.x + cr.w) * s)) + f.offset.x, f.buf.w)
+	cy1 := min(i32(math.ceil(f32(cr.y + cr.h) * s)) + f.offset.y, f.buf.h)
 	if cx1 <= cx0 || cy1 <= cy0 do return
 
 	region: px.Region32
@@ -150,8 +149,8 @@ draw_text_item :: proc(f: ^Frame, t: Text_Item) {
 	r := run_make(font, t.str)
 	defer run_free(r)
 
-	pen := i32(math.round(f32(t.pos.x) * s))
-	baseline := i32(math.round(f32(t.pos.y) * s)) + font.ascent
+	pen := i32(math.round(f32(t.pos.x) * s)) + f.offset.x
+	baseline := i32(math.round(f32(t.pos.y) * s)) + f.offset.y + font.ascent
 	for g in r.glyphs {
 		gx, gy := pen + g.x, baseline - g.y
 		if g.is_color_glyph {
@@ -169,13 +168,29 @@ draw_text_item :: proc(f: ^Frame, t: Text_Item) {
 render :: proc(w: ^Window, b: ^Buffer) {
 	tvg.swcanvas_set_target(S.canvas, raw_data(b.pixels), u32(b.w), u32(b.w), u32(b.h), .ARGB8888)
 
-	f := Frame{win = w, buf = b, scale = w.scale, first = true, clip = UNCLIPPED, radius = w.widget_radius}
+	f := Frame{win = w, buf = b, scale = w.scale, clip = UNCLIPPED, radius = w.widget_radius}
 	f.texts = make([dynamic]Text_Item, context.temp_allocator)
 	f.dst = px.image_create_bits_no_clear(.a8r8g8b8, b.w, b.h, raw_data(b.pixels), b.w * 4)
 	defer px.image_unref(f.dst)
 
-	// Base layer: the window background.
-	if w.background.a != 0 {
+	// The window background. A full-screen menu is mostly backdrop: fill that
+	// ourselves, and only where the buffer doesn't have it already.
+	if w.level < 1 && w.slide != {} {
+		for i in 0 ..< 2 do f.offset[i] = i32(math.round(f32(w.slide[i]) * w.scale * (1 - w.level)))
+	}
+	all := Px_Rect{0, 0, b.w, b.h}
+	menu := w.menu && w.panel.w > 0
+	if menu {
+		inner := px_rect(w.panel, w.scale, f.offset, b.w, b.h)
+		outer := premultiply(w.background, w.level)
+		if !b.reusable || b.outer != outer || b.inner != inner do fill_outside(b, inner, outer)
+		b.inner, b.outer, b.reusable = inner, outer, true
+		fill_rect(b, inner, premultiply(w.background)) // faded below, with the panel
+	} else {
+		b.inner, b.reusable = {}, false
+		fill_rect(b, all, premultiply(w.background) if w.corner_radius <= 0 else 0)
+	}
+	if !menu && w.background.a != 0 && w.corner_radius > 0 {
 		tvg.scene_add(layer_root(&f), rect_shape(0, 0, f32(w.size[0]), f32(w.size[1]), w.corner_radius, w.background))
 	}
 
@@ -218,4 +233,9 @@ render :: proc(w: ^Window, b: ^Buffer) {
 		cmd = next
 	}
 	flush_layer(&f)
+
+	for fd in w.fades {
+		pixels_scale(b, b, px_rect(fd.rect, w.scale, f.offset, b.w, b.h), fade_factor(fd.alpha))
+	}
+	if w.level < 1 do pixels_scale(b, b, b.inner if menu else all, fade_factor(w.level))
 }

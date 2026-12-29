@@ -54,6 +54,11 @@ Window_Desc :: struct {
 	corner_radius:  f32, // background's
 	widget_radius:  f32, // microui's rects (buttons, ...)
 
+	// animation, in ms; 0 = none (anim.odin)
+	enter_ms:       u32,    // fade in when opened
+	exit_ms:        u32,    // fade out when closed (not popups). `closed` is still called at once.
+	slide:          [2]i32, // logical px: where the contents start from while entering
+
 	// behaviour. draw runs inside a microui root container covering the window.
 	draw:           proc(w: ^Window, ctx: ^mu.Context),
 	// Raw key hook, before microui sees the key. Return true to consume it.
@@ -89,7 +94,21 @@ Window :: struct {
 	configured:    bool,
 	dirty:         bool,
 	settle:        bool, // one more frame after input: microui hover lags a frame
-	dead:          bool,
+	dead:          bool, // closed, as far as the app is concerned
+
+	// animation (anim.odin)
+	anims:         map[mu.Id]Anim,
+	fades:         [dynamic]Fade,
+	ui_frames:     u32,
+	animating:     bool,         // something moved in the last frame: draw another
+	frame_cb:      ^wl.callback, // pending wl_surface.frame
+	entered:       bool,
+	enter_at:      time.Tick,    // first frame
+	level:         f32,          // opacity of the last picture, while entering or exiting
+	last:          ^Buffer,      // the last picture
+	exiting:       bool,         // dead, but its last picture is fading out
+	exit_at:       time.Tick,
+	exit_level:    f32,
 }
 
 // ---------------------------------------------------------------------------
@@ -175,10 +194,15 @@ popup_open :: proc(parent: ^Window, anchor: mu.Rect, desc: Window_Desc, placemen
 	return w
 }
 
-// Closes a window (and its popups). Its `closed` callback runs now;
-// the memory is freed at the end of the loop iteration.
-window_close :: proc(w: ^Window) {
-	if w == nil || w.dead do return
+// Closes a window (and its popups). Its `closed` callback runs now, and w must
+// not be used after this iteration of the loop. With exit_ms, its last picture
+// then fades out, unless animated = false.
+window_close :: proc(w: ^Window, animated := true) {
+	if w == nil do return
+	if w.dead {
+		exit_end(w) // closed again (by the compositor, or at exit): stop fading
+		return
+	}
 	w.dead = true
 	for len(w.popups) > 0 do window_close(w.popups[len(w.popups) - 1]) // removes itself from the list
 	if w.parent != nil {
@@ -191,13 +215,21 @@ window_close :: proc(w: ^Window) {
 	if w.closed != nil do w.closed(w)
 
 	if w.inhibitor != nil do zwpii.idle_inhibitor_v1_destroy(w.inhibitor)
+	w.inhibitor = nil
+	if !animated || !exit_begin(w) do window_destroy_surface(w)
+}
+
+@(private)
+window_destroy_surface :: proc(w: ^Window) {
+	if w.frame_cb != nil do wl.callback_destroy(w.frame_cb)
+	w.frame_cb, w.last = nil, nil
 	if w.popup != nil do xdg.popup_destroy(w.popup)
 	if w.xdg_surface != nil do xdg.surface_destroy(w.xdg_surface)
 	if w.layer_surface != nil do wlr.layer_surface_v1_destroy(w.layer_surface)
 	if w.viewport != nil do wp.viewport_destroy(w.viewport)
 	if w.frac != nil do wpfs.fractional_scale_v1_destroy(w.frac)
 	wl.surface_destroy(w.surface)
-	w.popup, w.xdg_surface, w.layer_surface, w.viewport, w.frac, w.surface, w.inhibitor = nil, nil, nil, nil, nil, nil, nil
+	w.popup, w.xdg_surface, w.layer_surface, w.viewport, w.frac, w.surface = nil, nil, nil, nil, nil, nil
 	for &b in w.buffers do buffer_destroy(&b)
 }
 
@@ -238,7 +270,8 @@ idle_inhibit_supported :: proc() -> bool {return S.idle_mgr != nil}
 
 // Opens a menu the way ashell does: an overlay over the whole output with a
 // dimmed backdrop. Draw the panel with menu_panel; a click outside it, or
-// Esc, closes the menu.
+// Esc, closes the menu. Draw only inside the panel: the rest is not repainted
+// every frame.
 menu_open :: proc(output: ^Output, desc: Window_Desc, backdrop: u8 = 64) -> ^Window {
 	d := desc
 	d.output = output
@@ -298,6 +331,8 @@ window_new :: proc(desc: Window_Desc) -> ^Window {
 window_free :: proc(w: ^Window) {
 	delete(w.popups)
 	delete(w.events)
+	delete(w.anims)
+	delete(w.fades)
 	textedit.destroy(&w.ui.textbox_state)
 	free(w.ui)
 	free(w)
@@ -421,7 +456,20 @@ window_draw :: proc(w: ^Window) -> bool {
 	ui_frame(w)
 	if w.dead do return true // draw callback closed it
 	t1 := time.tick_now()
+
+	if !w.entered do w.entered, w.enter_at = true, anim.now
+	level := f32(1)
+	if w.enter_ms > 0 {
+		level = ease_out(anim_t(w.enter_at, anim.now, f32(w.enter_ms)))
+		if level < 1 do w.animating = true
+	}
+	// a menu whose backdrop and panel stay put changed only inside the panel
+	old_inner := w.last.inner if w.last != nil else {}
+	same := w.menu && w.last != nil && w.last.w == pw && w.last.h == ph && w.level == level
+	w.level = level
 	render(w, b)
+	damage := Px_Rect{0, 0, pw, ph}
+	if same && b.inner == old_inner && b.inner != {} do damage = b.inner
 	if profile.on {
 		profile.frames += 1
 		profile.ui += time.tick_diff(t0, t1)
@@ -433,10 +481,8 @@ window_draw :: proc(w: ^Window) -> bool {
 	} else if w.scale120 % 120 == 0 {
 		wl.surface_set_buffer_scale(w.surface, i32(w.scale120 / 120))
 	}
-	wl.surface_attach(w.surface, b.wl_buf, 0, 0)
-	wl.surface_damage_buffer(w.surface, 0, 0, pw, ph)
-	wl.surface_commit(w.surface)
-	b.busy = true
+	if w.animating do frame_request(w)
+	window_commit(w, b, damage)
 
 	if had_input do w.settle = true
 	seat_update_cursor(w)
@@ -444,8 +490,22 @@ window_draw :: proc(w: ^Window) -> bool {
 }
 
 @(private)
+window_commit :: proc(w: ^Window, b: ^Buffer, d: Px_Rect) {
+	wl.surface_attach(w.surface, b.wl_buf, 0, 0)
+	wl.surface_damage_buffer(w.surface, d.x0, d.y0, d.x1 - d.x0, d.y1 - d.y0)
+	wl.surface_commit(w.surface)
+	b.busy = true
+	w.last = b
+}
+
+@(private)
 ui_frame :: proc(w: ^Window) {
 	ctx := w.ui
+	anim.now, anim.win = time.tick_now(), w
+	defer anim.win = nil
+	w.animating = false
+	w.ui_frames += 1
+	clear(&w.fades)
 	for &ev in w.events {
 		switch ev.kind {
 		case .Move:     mu.input_mouse_move(ctx, ev.x, ev.y)
@@ -471,6 +531,7 @@ ui_frame :: proc(w: ^Window) {
 		mu.end_window(ctx)
 	}
 	mu.end(ctx)
+	anim_sweep(w)
 	if !w.dead do text_input_sync(w)
 	if pressed_outside do window_close(w)
 }
@@ -490,6 +551,11 @@ Buffer :: struct {
 	pixels: []u32, // ARGB8888 premultiplied, mmapped memfd
 	w, h:   i32,
 	busy:   bool,  // compositor still reading it
+
+	// for menus: the panel's pixels, and the colour everywhere else
+	inner:    Px_Rect,
+	outer:    u32,
+	reusable: bool, // the pixels outside `inner` are still `outer`
 }
 
 @(private)

@@ -43,10 +43,14 @@ menu_toggle :: proc(bar: ^Bar, kind: Menu_Kind, x: i32) {
 	app.menu_bar = bar
 	app.menu_x = x
 	app.menu_h = 120 // first guess; the first frame measures the real one
+	app.menu_measured = false
 	if kind == .Settings do custom_buttons_refresh()
 	app.menu = shell.menu_open(bar.output, {
 		namespace     = "ogbar-menu",
 		widget_radius = 6,
+		enter_ms      = 140,
+		exit_ms       = 110,
+		slide         = {0, -10 if config.position == .Top else 10},
 		draw          = draw_menu,
 		key           = menu_key,
 		closed        = proc(w: ^shell.Window) {
@@ -98,11 +102,16 @@ draw_menu :: proc(w: ^shell.Window, ctx: ^mu.Context) {
 	style(ctx)
 	bar_h := config.height
 	pw := menu_width(app.menu_kind)
-	y := bar_h + 6 if config.position == .Top else w.size.y - bar_h - 6 - app.menu_h
-	panel := shell.menu_panel(w, ctx, app.menu_x, y, pw, app.menu_h, with_alpha(theme.bg, config.menu_opacity), 12)
+	// grows and shrinks with its contents, which are cut off at its edge
+	ph := app.menu_h
+	if app.menu_measured do ph = i32(shell.animate(ctx, "menu-height", f32(ph)) + 0.5)
+	y := bar_h + 6 if config.position == .Top else w.size.y - bar_h - 6 - ph
+	panel := shell.menu_panel(w, ctx, app.menu_x, y, pw, ph, with_alpha(theme.bg, config.menu_opacity), 12)
 	// a hairline border so the panel reads on light backgrounds
 	c := Col{ctx = ctx, x = panel.x + MENU_PAD, w = panel.w - MENU_PAD * 2, y = panel.y + MENU_PAD, gap = 6}
 
+	mu.push_clip_rect(ctx, panel)
+	defer mu.pop_clip_rect(ctx)
 	switch app.menu_kind {
 	case .Settings:      draw_settings(&c, w)
 	case .SystemInfo:    draw_sysinfo_menu(&c)
@@ -115,6 +124,7 @@ draw_menu :: proc(w: ^shell.Window, ctx: ^mu.Context) {
 	}
 
 	need := c.y - c.gap + MENU_PAD - panel.y
+	app.menu_measured = true
 	if need != app.menu_h {
 		app.menu_h = need
 		shell.window_redraw(w)

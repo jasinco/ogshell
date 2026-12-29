@@ -60,6 +60,7 @@ App :: struct {
 	menu_bar:    ^Bar,
 	menu_x:      i32,
 	menu_h:      i32,
+	menu_measured: bool, // menu_h is real, not the first guess
 	tray_key:    string, // the tray item whose menu is open
 	tray_stack:  [dynamic]i32, // submenu path
 
@@ -147,6 +148,7 @@ setup :: proc() {
 	app.huge  = shell.font_create(config.font, config.font_size * 2.2)
 	app.small = shell.font_create(config.font, config.font_size - 2)
 
+	shell.set_animation_scale(config.animation)
 	launcher.init({
 		font      = config.font,
 		font_size = config.font_size + 1,
@@ -274,7 +276,7 @@ set_visible :: proc(visible: bool) {
 	if visible == !app.hidden do return
 	app.hidden = !visible
 	if app.hidden {
-		if app.menu != nil do shell.window_close(app.menu)
+		if app.menu != nil do shell.window_close(app.menu, animated = false)
 		for len(app.bars) > 0 do shell.window_close(app.bars[len(app.bars) - 1].win)
 	} else {
 		for o in shell.outputs() do if wants_output(o) do bar_open(o)
@@ -389,12 +391,14 @@ hit :: proc(ctx: ^mu.Context, r: mu.Rect, id: string, active := false, fill: mu.
 	mu.update_control(ctx, uid, r, {})
 	clicks: shell.Clicks
 	if ctx.focus_id == uid && ctx.mouse_pressed_bits != {} do clicks = ctx.mouse_pressed_bits
+	color := fill
 	switch {
-	case active:             mu.draw_rect(ctx, r, fill if fill.a > 0 else theme.stronger)
-	case ctx.focus_id == uid: mu.draw_rect(ctx, r, theme.stronger)
-	case ctx.hover_id == uid: mu.draw_rect(ctx, r, theme.strong)
-	case fill.a > 0:          mu.draw_rect(ctx, r, fill)
+	case active:              color = fill if fill.a > 0 else theme.stronger
+	case ctx.focus_id == uid: color = theme.stronger
+	case ctx.hover_id == uid: color = theme.strong
 	}
+	color = shell.animate_color(ctx, uid, color, 110)
+	if color.a > 0 do mu.draw_rect(ctx, r, color)
 	return clicks
 }
 

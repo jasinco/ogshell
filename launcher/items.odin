@@ -345,7 +345,8 @@ activate :: proc(v: ^View, it: ^Item) {
 		v.message = "Could not start it"
 		return
 	}
-	close()
+	// at once: the program may be a screenshot tool, or need the keyboard
+	close(animated = false)
 }
 
 @(private)

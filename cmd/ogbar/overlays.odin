@@ -47,6 +47,8 @@ osd_show :: proc(icon: string, value: f32, text: string) {
 			height        = 52,
 			background    = with_alpha(theme.bg, config.osd_opacity),
 			corner_radius = 26,
+			enter_ms      = 100,
+			exit_ms       = 180,
 			draw          = draw_osd,
 			closed        = proc(w: ^shell.Window) {osd.win = nil},
 		})
@@ -63,7 +65,7 @@ draw_osd :: proc(w: ^shell.Window, ctx: ^mu.Context) {
 	r := mu.Rect{16, 0, w.size.x - 32, w.size.y}
 	shell.label(ctx, {r.x, r.y, 30, r.h}, osd.icon, theme.primary, app.big)
 	if osd.value >= 0 {
-		shell.progress(ctx, {r.x + 40, r.y + r.h / 2 - 4, r.w - 90, 8}, osd.value / max(config.max_volume, 1), theme.strong, theme.primary)
+		shell.progress(ctx, {r.x + 40, r.y + r.h / 2 - 4, r.w - 90, 8}, shell.animate(ctx, "osd-value", osd.value / max(config.max_volume, 1), 120), theme.strong, theme.primary)
 		shell.label(ctx, {r.x + r.w - 46, r.y, 46, r.h}, fmt.tprintf("%d%%", int(osd.value * 100 + 0.5)), theme.text)
 	} else {
 		shell.label(ctx, {r.x + 40, r.y, r.w - 40, r.h}, osd.text, theme.text, opt = {})
@@ -80,33 +82,47 @@ focused_output :: proc() -> ^shell.Output {
 // Toasts
 // ---------------------------------------------------------------------------
 
+Toast :: struct {
+	id:      u32,
+	leaving: bool, // fading out; removed when done
+}
+
 toasts: struct {
 	win: ^shell.Window,
-	ids: [dynamic]u32, // shown, oldest first
+	list: [dynamic]Toast, // shown, oldest first
 	expires: map[u32]time.Tick, // when each one goes; a replacement extends it
 	timer:   ^shell.Timer,      // for the earliest of them
 }
 
 TOAST_W :: 360
 TOAST_PAD :: 6 // around each card
+TOAST_GAP :: 8 // between them
+
+toast_height :: proc(n: ^notifd.Notification) -> i32 {
+	return card_height(n, TOAST_W - TOAST_PAD * 2) + TOAST_PAD * 2
+}
 
 toasts_height :: proc() -> i32 {
 	h: i32
-	for id in toasts.ids {
-		if n, _ := notifd.find(id); n != nil do h += card_height(n, TOAST_W - TOAST_PAD * 2) + TOAST_PAD * 2 + 8
+	for t in toasts.list {
+		if n, _ := notifd.find(t.id); n != nil do h += toast_height(n) + TOAST_GAP
 	}
-	return max(h - 8, 1)
+	return max(h - TOAST_GAP, 1)
+}
+
+toasts_at_bottom :: proc() -> bool {
+	return config.toast_position in bit_set[Toast_Position]{.BottomLeft, .BottomCenter, .BottomRight}
 }
 
 on_notification :: proc(n: ^notifd.Notification) {
 	if !config.toast || app.menu_kind == .Notifications do return
 	if notifd.state.dnd && n.urgency != .Critical do return
 	shown := false // replaced while showing: restart its timer
-	for id in toasts.ids do if id == n.id do shown = true
-	if !shown do append(&toasts.ids, n.id)
-	for len(toasts.ids) > max(config.toast_limit, 1) {
-		delete_key(&toasts.expires, toasts.ids[0])
-		ordered_remove(&toasts.ids, 0)
+	for &t in toasts.list do if t.id == n.id do shown, t.leaving = true, false
+	if !shown do append(&toasts.list, Toast{id = n.id})
+	for len(toasts.list) > max(config.toast_limit, 1) {
+		delete_key(&toasts.expires, toasts.list[0].id)
+		ordered_remove(&toasts.list, 0)
 	}
 	timeout := n.timeout_ms if n.timeout_ms > 0 else i32(config.toast_timeout_ms)
 	delete_key(&toasts.expires, n.id)
@@ -126,33 +142,39 @@ toasts_arm :: proc() {
 	next := max(time.Duration)
 	for _, at in toasts.expires do next = min(next, time.tick_diff(now, at))
 	toasts.timer = shell.timer_start(max(next, 0) + time.Millisecond, proc(t: ^shell.Timer) {
-		#reverse for id, i in toasts.ids {
-			if at, ok := toasts.expires[id]; ok && time.tick_since(at) >= 0 {
-				delete_key(&toasts.expires, id)
-				ordered_remove(&toasts.ids, i)
+		for &t in toasts.list {
+			if at, ok := toasts.expires[t.id]; ok && time.tick_since(at) >= 0 {
+				delete_key(&toasts.expires, t.id)
+				t.leaving = true
 			}
 		}
-		toasts_layout()
+		shell.window_redraw(toasts.win)
+		toasts_arm()
 	}, repeat = false)
 }
 
+// After the list changed: drops what was dismissed elsewhere, and opens, grows
+// or closes the window. draw_toasts shrinks it, once nothing moves any more.
 toasts_layout :: proc() {
-	// drop ones dismissed elsewhere
-	for i := len(toasts.ids) - 1; i >= 0; i -= 1 {
-		if n, _ := notifd.find(toasts.ids[i]); n == nil {
-			delete_key(&toasts.expires, toasts.ids[i])
-			ordered_remove(&toasts.ids, i)
+	for i := len(toasts.list) - 1; i >= 0; i -= 1 {
+		id := toasts.list[i].id
+		if n, _ := notifd.find(id); n == nil {
+			delete_key(&toasts.expires, id)
+			ordered_remove(&toasts.list, i)
 		}
 	}
 	toasts_arm()
-	if len(toasts.ids) == 0 {
+	if len(toasts.list) == 0 {
 		if toasts.win != nil do shell.window_close(toasts.win)
 		return
 	}
 	h := toasts_height()
 	if toasts.win != nil {
-		toasts.win.height = h
-		shell.window_update(toasts.win)
+		if h > toasts.win.height {
+			toasts.win.height = h
+			shell.window_update(toasts.win)
+		}
+		shell.window_redraw(toasts.win)
 		return
 	}
 	anchor: shell.Edges
@@ -181,7 +203,7 @@ toasts_layout :: proc() {
 		draw          = draw_toasts,
 		closed        = proc(w: ^shell.Window) {
 			toasts.win = nil
-			clear(&toasts.ids)
+			clear(&toasts.list)
 			clear(&toasts.expires)
 		},
 	})
@@ -189,27 +211,54 @@ toasts_layout :: proc() {
 
 draw_toasts :: proc(w: ^shell.Window, ctx: ^mu.Context) {
 	style(ctx)
-	y: i32
-	for id in toasts.ids {
-		n, _ := notifd.find(id)
+	bottom := toasts_at_bottom()
+	side: f32 // new ones slide in from the nearest side of the screen
+	#partial switch config.toast_position {
+	case .TopLeft, .BottomLeft:   side = -24
+	case .TopRight, .BottomRight: side = 24
+	}
+	total := toasts_height()
+	before: i32 // height of the ones above
+	settled, changed := true, false
+	gone := -1 // faded out completely
+	for &t, i in toasts.list {
+		n, _ := notifd.find(t.id)
 		if n == nil { // closed by its app, or from the menu
-			shell.later(0, proc(_: rawptr) {toasts_layout()})
+			changed = true
 			continue
 		}
-		h := card_height(n, w.size.x - TOAST_PAD * 2) + TOAST_PAD * 2
-		shell.set_radius(ctx, 12)
-		mu.draw_rect(ctx, {0, y, w.size.x, h}, with_alpha(theme.bg, config.toast_opacity))
-		shell.set_radius(ctx, -1)
-		inner := Col{ctx = ctx, x = TOAST_PAD, w = w.size.x - TOAST_PAD * 2, y = y + TOAST_PAD, gap = 0}
-		if notification_card(&inner, n, "toast") {
-			shell.later(0, proc(_: rawptr) {toasts_layout()})
-			return
+		h := toast_height(n)
+		// distance from the screen edge the stack hangs on
+		target := f32(total - before - h if bottom else before)
+		before += h + TOAST_GAP
+		at := shell.animate(ctx, fmt.tprintf("toast-y%d", t.id), target)
+		alpha := shell.animate(ctx, fmt.tprintf("toast-a%d", t.id), 0 if t.leaving else 1, 180, from = 0)
+		if at != target do settled = false
+		if t.leaving && alpha <= 0 {
+			gone = i // one per frame is enough
+			continue
 		}
-		y += h + 8
+		x := i32((1 - alpha) * side)
+		y := i32(at + 0.5)
+		if bottom do y = w.size.y - y - h
+		r := mu.Rect{x, y, w.size.x, h}
+		shell.set_radius(ctx, 12)
+		mu.draw_rect(ctx, r, with_alpha(theme.bg, config.toast_opacity))
+		shell.set_radius(ctx, -1)
+		inner := Col{ctx = ctx, x = x + TOAST_PAD, w = w.size.x - TOAST_PAD * 2, y = y + TOAST_PAD, gap = 0}
+		dismissed := notification_card(&inner, n, "toast")
+		shell.fade(ctx, r, alpha)
+		if dismissed do changed = true // n is gone
 	}
-	// a replaced notification can change height
-	if want := toasts_height(); want != w.height {
-		w.height = want
+	if gone >= 0 {
+		delete_key(&toasts.expires, toasts.list[gone].id)
+		ordered_remove(&toasts.list, gone)
+		changed = true
+	}
+	if changed do shell.later(0, proc(_: rawptr) {toasts_layout()})
+	// one went away, or a replaced notification has another height
+	if total > w.height || total < w.height && settled && !changed {
+		w.height = total
 		shell.window_update(w)
 	}
 }

@@ -137,6 +137,7 @@ Config :: struct {
 	menu_backdrop:    u8,   // 0..255 dim behind open menus
 	bar_opacity:      f32,
 	menu_opacity:     f32,
+	animation:        f32, // multiplies every duration: 1 = normal, 2 = slower, 0 = none
 	osd_opacity:      f32,
 	toast_opacity:    f32,
 }
@@ -204,6 +205,7 @@ config := Config {
 	menu_backdrop = 64, // 0.25
 	bar_opacity   = 1.0,
 	menu_opacity  = 0.92,
+	animation     = 1,
 	osd_opacity   = 0.9,
 	toast_opacity = 0.95,
 }

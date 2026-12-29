@@ -114,6 +114,7 @@ To try every module at once: `odin build cmd/ogbar -define:OGBAR_DEMO=true -out:
 
 **Overlays**:
 
+- **Animations**: menus, the OSD and toasts fade, menus follow the height of their contents, toasts slide in and close gaps, hover and the active workspace ease. `animation` in the config multiplies every duration (0 = off).
 - **OSD** at the bottom of the screen for IPC volume, microphone, brightness, airplane-mode and idle-inhibitor changes (`osd`, `osd_timeout_ms`).
 - **Toasts** for new notifications (`toast_position`, `toast_timeout_ms`, `toast_limit`). Critical ones stay until dismissed; do not disturb hides the rest.
 
@@ -281,6 +282,7 @@ main :: proc() {
 | **Input** (`input.odin`) | Pointer, buttons and scroll go to microui (`ctx.scroll_delta`). Keyboard via xkbcommon: text and editing keys go to microui (so `mu.textbox` works), with key repeat; `key_debounce`, `key_repeat_delay`, `key_repeat_gap` and `only_arrows_repeat` in `Window_Desc` tame it. For input methods (fcitx5, ibus), use `text_field` instead (`textinput.odin`): it shows the text being composed, and tells the input method where the caret is and, with `purpose`, what the field is for. `text_input_composing` says whether something is being composed. A window's `key` hook sees each `Key_Event{sym, text, pressed, repeat, ctrl, shift, alt, logo}` first and can consume it. The cursor turns into a hand over anything hovered. |
 | **Text** (`text.odin`) | `font_create(pattern, size)` returns a `mu.Font` to pass to widgets or set as `ctx.style.font`. Fonts are created per output scale on demand. `text_width`, `text_height` in logical px. |
 | **Widgets** (`widgets.odin`) | `label`, `button` (returns which mouse buttons clicked it; a stable `id` keeps it the same widget while its text changes), `hovered`, `center`, and `row` / `row_label` / `row_button` / `row_slot` / `row_remaining` for bars that fill from both ends. All of microui's own widgets work too. |
+| **Animation** (`anim.odin`) | `enter_ms`, `exit_ms` and `slide` in `Window_Desc` fade a window in and out. In a draw callback, `animate(ctx, id, target)` and `animate_color` return a value that eases to its target; `fade(ctx, rect, alpha)` sets the opacity of a part. `set_animation_scale(0)` or `SHELL_ANIMATION=0` turns it all off, `2` is half speed. Frames follow the compositor's frame callbacks, and only while something moves. |
 | **Sources** (`sources.odin`) | `timer_start(interval, cb, align, repeat)` / `timer_stop`; `process_run(argv, on_line, on_exit)` streams stdout lines (pidfd-reaped, no zombies); `exec(argv...)`, `exec_shell(cmdline)`, `process_kill`; `read_file` for `/proc` and `/sys`; `unix_connect`, `write_all`, `Line_Reader` for socket protocols. |
 | **IPC** (`ipc.odin`) | `$XDG_RUNTIME_DIR/<app_id>.sock`. One request per connection: arguments joined by tabs, then a newline; the reply is the handler's return value. A second instance refuses to start while one is running. |
 | **niri** (`shell/niri`) | `start(changed)` subscribes to niri's event stream. `state` holds `workspaces`, `windows`, `focused_window`, `keyboard_layouts` and `overview_open`, all kept current. Queries: `workspaces_on(output)`, `workspace(id)`, `window(id)`, `focused_window()`, `window_output(w)`, `keyboard_layout()`. Actions: `action(json)`, `focus_workspace`, `focus_workspace_up`/`down`, `focus_window`, `toggle_overview`, `spawn`. |
@@ -288,7 +290,7 @@ main :: proc() {
 Rules of thumb:
 
 - **Redraws are explicit.** Windows redraw on input, configure, scale changes and `redraw_all()` / `window_redraw()`. Call one of those from a timer or service callback when what you show changed; `niri.start()` does it for you by default.
-- **Closing is safe anywhere.** `window_close`, `timer_stop` and `unwatch` may be called from any callback, including the window's own `draw` or `key`. A closed window's `closed` callback runs right away; its memory is freed at the end of the loop iteration.
+- **Closing is safe anywhere.** `window_close`, `timer_stop` and `unwatch` may be called from any callback, including the window's own `draw` or `key`. A closed window's `closed` callback runs right away; its memory is freed at the end of the loop iteration. With `exit_ms`, only its last picture stays to fade out, without input; `window_close(w, animated = false)` skips that.
 - **`draw` runs inside a full-window microui container** with no frame or padding. Use absolute rects (`shell.row`, `shell.center`) or microui's own `layout_row`.
 - **Coordinates are logical pixels.** The toolkit renders at the output's real scale.
 - Per-window state goes in `Window_Desc.user`; per-output state in `Output.user`.
@@ -551,6 +553,7 @@ The ashell-style bar runs more services (D-Bus on two buses, NetworkManager, UPo
 
 ## Known limitations / TODO
 
+- Popups (`popup_open`) fade in but not out. A dismissed notification disappears at once, because its data is gone; the others then close the gap.
 - Input methods don't get the text around the caret, so features that rewrite already finished text don't work.
 - The launcher shows at most 5000 items per folder.
 - Text color alpha is applied to normal glyphs but not to color emoji.
