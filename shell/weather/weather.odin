@@ -3,7 +3,8 @@
 //
 // Location: coordinates, a city name (Open-Meteo geocoding), or the
 // current one from IP geolocation (ip-api.com). Each of these sends a
-// request to that service.
+// request to that service. ip-api.com is only free over plain HTTP, so others on
+// the network can see or change its answer: prefer a city or coordinates.
 //
 //   weather.start(weather.Location{city = "Taipei"})
 //   weather.state.current.temp
@@ -78,7 +79,7 @@ locate :: proc() {
 	loc := svc.loc
 	switch {
 	case loc.current:
-		shell.run_capture({"curl", "-fsS", "--max-time", "10", "http://ip-api.com/json/?fields=lat,lon,city"}, proc(out: string, code: int, user: rawptr) {
+		shell.run_capture({"curl", "-fsS", "--max-filesize", "1000000", "--max-time", "10", "http://ip-api.com/json/?fields=lat,lon,city"}, proc(out: string, code: int, user: rawptr) {
 			ok := false
 			defer if !ok do shell.later(RETRY, proc(_: rawptr) {locate()})
 			v, err := json.parse_string(out, .JSON, true, context.temp_allocator)
@@ -90,7 +91,7 @@ locate :: proc() {
 		})
 	case loc.city != "":
 		url := fmt.tprintf("https://geocoding-api.open-meteo.com/v1/search?count=1&name=%s", percent_encode(loc.city))
-		shell.run_capture({"curl", "-fsS", "--max-time", "10", url}, proc(out: string, code: int, user: rawptr) {
+		shell.run_capture({"curl", "-fsS", "--max-filesize", "1000000", "--max-time", "10", url}, proc(out: string, code: int, user: rawptr) {
 			ok := false
 			defer if !ok do shell.later(RETRY, proc(_: rawptr) {locate()})
 			v, err := json.parse_string(out, .JSON, true, context.temp_allocator)
@@ -160,7 +161,7 @@ fetch :: proc() {
 		"&temperature_unit=%s&wind_speed_unit=%s",
 		svc.lat, svc.lon, "fahrenheit" if svc.unit == .Fahrenheit else "celsius",
 		wind_param())
-	shell.run_capture({"curl", "-fsS", "--max-time", "15", url}, proc(out: string, code: int, user: rawptr) {
+	shell.run_capture({"curl", "-fsS", "--max-filesize", "1000000", "--max-time", "15", url}, proc(out: string, code: int, user: rawptr) {
 		if code != 0 { // keep the last good reading
 			shell.later(RETRY, proc(_: rawptr) {fetch()})
 			return

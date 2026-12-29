@@ -32,7 +32,8 @@ Ipc_Conn :: struct {
 @(private)
 ipc_socket_path :: proc(app_id: string, allocator := context.allocator) -> string {
 	dir := os.get_env("XDG_RUNTIME_DIR", context.temp_allocator)
-	if dir == "" do dir = "/tmp"
+	// never /tmp: another user could put their own socket there first
+	if dir == "" do dir = fmt.tprintf("/run/user/%d", linux.getuid())
 	return fmt.aprintf("%s/%s.sock", dir, app_id, allocator = allocator)
 }
 

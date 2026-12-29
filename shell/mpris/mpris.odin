@@ -140,7 +140,7 @@ on_player_props :: proc(r: dbus.Reply) {
 	if p == nil || r.error != "" || len(r.args) == 0 do return
 	d := dbus.dict(r.args[0])
 	md := dbus.dict(dbus.get(d, "Metadata"))
-	set :: proc(dst: ^string, s: string) {delete(dst^); dst^ = strings.clone(s)}
+	set :: proc(dst: ^string, s: string) {delete(dst^); dst^ = strings.clone(shell.clip_text(s, 1024))} // web pages choose these
 	set(&p.title, dbus.str(dbus.get(md, "xesam:title")))
 	artists := dbus.list(dbus.get(md, "xesam:artist"))
 	set(&p.artist, dbus.str(artists[0]) if len(artists) > 0 else "")
@@ -166,7 +166,7 @@ on_root_props :: proc(r: dbus.Reply) {
 	if p == nil || r.error != "" || len(r.args) == 0 do return
 	d := dbus.dict(r.args[0])
 	delete(p.identity)
-	p.identity = strings.clone(dbus.str(dbus.get(d, "Identity")))
+	p.identity = strings.clone(shell.clip_text(dbus.str(dbus.get(d, "Identity")), 1024))
 	delete(p.desktop)
 	p.desktop = strings.clone(dbus.str(dbus.get(d, "DesktopEntry")))
 	p.can_raise = dbus.boolean(dbus.get(d, "CanRaise"))

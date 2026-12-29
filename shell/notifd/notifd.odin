@@ -126,6 +126,13 @@ handle :: proc(r: ^dbus.Request) -> bool {
 	return true
 }
 
+// Any program on the session bus can send anything, sandboxed ones included:
+// what we keep and draw has limits.
+@(private) MAX_ACTIONS   :: 8
+@(private) MAX_ICONS     :: 50       // only the newest notifications keep their picture
+@(private) MAX_ICON_FILE :: 4 << 20  // bytes
+@(private) MAX_ICON_SIZE :: 1024 * 1024 // pixels
+
 @(private)
 notify :: proc(a: []dbus.Value) -> u32 {
 	replaces := u32(dbus.int_(a[1]))
@@ -147,16 +154,18 @@ notify :: proc(a: []dbus.Value) -> u32 {
 			ordered_remove(&state.items, 0)
 		}
 	}
-	n.app = strings.clone(dbus.str(a[0]))
-	n.summary = strings.clone(dbus.str(a[3]))
-	n.body = strings.clone(dbus.str(a[4]))
+	n.app = clone(a[0], 256)
+	n.summary = clone(a[3], 1024)
+	n.body = clone(a[4], 4096)
 	acts := dbus.list(a[5])
 	for i := 0; i + 1 < len(acts); i += 2 {
-		append(&n.actions, Action{strings.clone(dbus.str(acts[i])), strings.clone(dbus.str(acts[i + 1]))})
+		// a shortened key would be a different action
+		if len(n.actions) == MAX_ACTIONS || len(dbus.str(acts[i])) > 1024 do break
+		append(&n.actions, Action{clone(acts[i], 1024), clone(acts[i + 1], 256)})
 	}
 	n.timeout_ms = i32(dbus.int_(a[7]))
 	n.urgency = Urgency(clamp(dbus.int_(dbus.get(hints, "urgency")), 0, 2)) if dbus.get(hints, "urgency") != nil else .Normal
-	n.desktop = strings.clone(dbus.str(dbus.get(hints, "desktop-entry")))
+	n.desktop = clone(dbus.get(hints, "desktop-entry"), 256)
 	n.at = time.now()
 
 	// image: image-data hint, image-path hint, then app_icon
@@ -169,12 +178,22 @@ notify :: proc(a: []dbus.Value) -> u32 {
 		name := dbus.str(dbus.get(hints, "image-path"))
 		if name == "" do name = dbus.str(a[2])
 		name = strings.trim_prefix(name, "file://")
-		if p := shell.icon_lookup(name); p != "" do n.icon = shell.image_load(p)
+		if p := shell.icon_lookup(name); p != "" do n.icon = shell.image_load(p, MAX_ICON_FILE, MAX_ICON_SIZE)
+	}
+	for old in state.items[:max(len(state.items) - MAX_ICONS, 0)] {
+		if old == n do continue
+		shell.image_free(old.icon)
+		old.icon = 0
 	}
 
 	if svc.on_new != nil do svc.on_new(n)
 	svc.changed()
 	return n.id
+}
+
+@(private)
+clone :: proc(v: dbus.Value, max_bytes: int) -> string {
+	return strings.clone(shell.clip_text(dbus.str(v), max_bytes))
 }
 
 // (iiibiiay): width, height, rowstride, has_alpha, bits, channels, data
@@ -184,7 +203,7 @@ image_data :: proc(v: []dbus.Value) -> shell.Image {
 	alpha, ch := dbus.boolean(v[3]), int(dbus.int_(v[5]))
 	data := dbus.bytes(v[6])
 	// any program can send this: distrust every number
-	if w <= 0 || h <= 0 || w > 4096 || h > 4096 || ch < 3 || ch > 4 || dbus.int_(v[4]) != 8 || stride < int(w) * ch do return 0
+	if w <= 0 || h <= 0 || w > 4096 || h > 4096 || ch < 3 || ch > 4 || dbus.int_(v[4]) != 8 || stride < int(w) * ch || stride > 1 << 20 do return 0
 	if len(data) < stride * int(h - 1) + int(w) * ch do return 0
 	px := make([]u32, w * h, context.temp_allocator)
 	for y in 0 ..< int(h) do for x in 0 ..< int(w) {

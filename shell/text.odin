@@ -85,6 +85,7 @@ Run :: struct {
 @(private)
 run_make :: proc(font: ^fcft.Font, s: string) -> (r: Run) {
 	if font == nil do return
+	s := clip_text(s, MAX_TEXT)
 	cps := make([dynamic]u32, 0, len(s), context.temp_allocator)
 	for c in s do append(&cps, u32(c))
 	if len(cps) == 0 do return
@@ -118,6 +119,7 @@ run_width_px :: proc(r: Run) -> i32 {
 
 // Width of `s` in logical px, at the scale of the window being drawn.
 text_width :: proc(s: string, font: mu.Font = nil) -> i32 {
+	s := clip_text(s, MAX_TEXT)
 	f := font_get(font, S.cur_scale120)
 	if f == nil do return 0
 	// Shaping is the expensive part, and bars measure the same strings
@@ -141,6 +143,18 @@ text_width :: proc(s: string, font: mu.Font = nil) -> i32 {
 width_cache_clear :: proc() {
 	for k in width_cache do delete(k.s)
 	clear(&width_cache)
+}
+
+// The longest string that is measured or drawn, in bytes: far more than fits a
+// screen. Shaping takes time, and some text comes from other programs.
+@(private) MAX_TEXT :: 4096
+
+// The start of s, at most max_bytes long, without cutting a character in half.
+clip_text :: proc(s: string, max_bytes: int) -> string {
+	if len(s) <= max_bytes do return s
+	n := max(max_bytes, 0)
+	for n > 0 && s[n] & 0xc0 == 0x80 do n -= 1
+	return s[:n]
 }
 
 // Line height of a font in logical px.

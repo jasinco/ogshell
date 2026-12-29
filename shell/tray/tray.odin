@@ -54,6 +54,9 @@ Item :: struct {
 	iface:          string, // org.kde... or org.freedesktop.StatusNotifierItem
 }
 
+@(private) MAX_ITEMS      :: 64
+@(private) MAX_MENU_ITEMS :: 500 // in one menu, submenus included
+
 State :: struct {
 	items:      [dynamic]^Item,
 	is_watcher: bool, // we own org.kde.StatusNotifierWatcher
@@ -128,7 +131,8 @@ menu_load :: proc(it: ^Item, done: proc(it: ^Item) = nil) {
 		if it == nil || r.error != "" || len(r.args) < 2 do return
 		free_menu(&it.menu)
 		root := dbus.list(r.args[1]) // (id, props, children)
-		if len(root) == 3 do parse_children(&it.menu, dbus.list(root[2]))
+		left := MAX_MENU_ITEMS
+		if len(root) == 3 do parse_children(&it.menu, dbus.list(root[2]), &left)
 		if c.done != nil do c.done(it)
 		svc.changed()
 	}, c)
@@ -223,7 +227,7 @@ add_item :: proc(spec: string, sender: string) {
 		if r.error != "" || len(r.args) == 0 do return
 		owner := dbus.str(r.args[0])
 		key := strings.concatenate({owner, path^}, context.temp_allocator)
-		if find(key) != nil do return
+		if find(key) != nil || len(state.items) >= MAX_ITEMS do return
 		it := new(Item)
 		it.key = strings.clone(key)
 		it.service = strings.clone(owner)
@@ -286,7 +290,7 @@ load_props :: proc(it: ^Item) {
 			return
 		}
 		d := dbus.dict(r.args[0])
-		set :: proc(dst: ^string, s: string) {delete(dst^); dst^ = strings.clone(s)}
+		set :: proc(dst: ^string, s: string) {delete(dst^); dst^ = strings.clone(shell.clip_text(s, 1024))}
 		set(&it.id, dbus.str(dbus.get(d, "Id")))
 		set(&it.title, dbus.str(dbus.get(d, "Title")))
 		set(&it.menu_path, dbus.str(dbus.get(d, "Menu")))
@@ -311,7 +315,7 @@ load_props :: proc(it: ^Item) {
 load_icon :: proc(name: string, pixmaps: dbus.Value, theme_path: string) -> shell.Image {
 	if name != "" {
 		if p := shell.icon_lookup(name, theme_path); p != "" {
-			img := shell.image_load_symbolic(p, symbolic_color) if strings.has_suffix(name, "-symbolic") else shell.image_load(p)
+			img := shell.image_load_symbolic(p, symbolic_color) if strings.has_suffix(name, "-symbolic") else shell.image_load(p, 4 << 20, 1024 * 1024)
 			if img != 0 do return img
 		}
 	}
@@ -349,8 +353,10 @@ item_call :: proc(it: ^Item, method: string, x, y: i32) {
 // --- dbusmenu layout: (i id, a{sv} props, av children) ---
 
 @(private)
-parse_children :: proc(out: ^[dynamic]Menu_Item, children: []dbus.Value) {
+parse_children :: proc(out: ^[dynamic]Menu_Item, children: []dbus.Value, left: ^int) {
 	for cv in children {
+		if left^ <= 0 do return
+		left^ -= 1
 		node := dbus.list(cv)
 		if len(node) < 3 do continue
 		props := dbus.dict(node[1])
@@ -363,8 +369,8 @@ parse_children :: proc(out: ^[dynamic]Menu_Item, children: []dbus.Value) {
 		case "radio":     item.toggle = .Radio
 		}
 		item.checked = dbus.int_(dbus.get(props, "toggle-state")) == 1
-		item.label = strip_mnemonic(dbus.str(dbus.get(props, "label")))
-		parse_children(&item.children, dbus.list(node[2]))
+		item.label = strip_mnemonic(shell.clip_text(dbus.str(dbus.get(props, "label")), 512))
+		parse_children(&item.children, dbus.list(node[2]), left)
 		append(out, item)
 	}
 }
@@ -424,6 +430,10 @@ watcher_call :: proc(r: ^dbus.Request) -> bool {
 		}
 		known := false
 		for s in svc.registered do if s == full do known = true
+		if !known && len(svc.registered) >= MAX_ITEMS {
+			dbus.reply_error(r, "org.freedesktop.DBus.Error.LimitsExceeded", "Too many tray items")
+			return true
+		}
 		if !known {
 			append(&svc.registered, strings.clone(full))
 			dbus.emit(r.bus, WATCHER_PATH, WATCHER, "StatusNotifierItemRegistered", proc(m: ^dbus.Message, user: rawptr) {

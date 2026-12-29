@@ -12,6 +12,7 @@ package shell
 import "core:fmt"
 import "core:os"
 import "core:strings"
+import "core:sys/linux"
 
 import mu "vendor:microui"
 
@@ -32,13 +33,15 @@ Image_Entry :: struct {
 
 @(private) images: [dynamic]Image_Entry // index + 1 = Image
 
-// Loads (or reuses) an image file. Returns 0 on failure.
-image_load :: proc(path: string) -> Image {
+// Loads (or reuses) an image file. Returns 0 on failure, or if the file is
+// larger than the limits; lower them for paths that come from other programs.
+image_load :: proc(path: string, max_bytes := MAX_IMAGE_BYTES, max_pixels := MAX_IMAGE_PIXELS) -> Image {
 	if path == "" do return 0
 	for &e, i in images do if e.paint != nil && e.path == path {
 		e.refs += 1
 		return Image(i + 1)
 	}
+	if !image_file_ok(path, max_bytes, max_pixels) do return 0
 	pic := tvg.picture_new()
 	if tvg.picture_load(pic, strings.clone_to_cstring(path, context.temp_allocator)) != .SUCCESS {
 		tvg.paint_unref(pic, true)
@@ -56,6 +59,7 @@ image_load_symbolic :: proc(path: string, color: mu.Color) -> Image {
 		e.refs += 1
 		return Image(i + 1)
 	}
+	if !image_file_ok(path, MAX_IMAGE_BYTES, MAX_IMAGE_PIXELS) do return 0
 	data, err := os.read_entire_file_from_path(path, context.temp_allocator)
 	if err != nil do return 0
 	hex := fmt.tprintf("#%02x%02x%02x", color.r, color.g, color.b)
@@ -72,10 +76,41 @@ image_load_symbolic :: proc(path: string, color: mu.Color) -> Image {
 	return image_add(pic, strings.clone(key))
 }
 
+MAX_IMAGE_BYTES  :: 32 << 20
+MAX_IMAGE_PIXELS :: 8192 * 4096
+
+// A regular file of reasonable size? Opening a FIFO would block the whole
+// shell, and a small PNG can unpack to gigabytes.
+@(private)
+image_file_ok :: proc(path: string, max_bytes, max_pixels: int) -> bool {
+	fd, err := linux.open(strings.clone_to_cstring(path, context.temp_allocator), {.NONBLOCK, .CLOEXEC})
+	if err != nil do return false
+	defer linux.close(fd)
+	st: linux.Stat
+	if linux.fstat(fd, &st) != nil || !linux.S_ISREG(st.mode) || int(st.size) > max_bytes do return false
+	h: [24]u8
+	if n, e := linux.read(fd, h[:]); e != nil || n < len(h) do return e == nil // too short for a PNG
+	if string(h[:8]) != "\x89PNG\r\n\x1a\n" do return true
+	be :: proc(b: []u8) -> int {return int(b[0]) << 24 | int(b[1]) << 16 | int(b[2]) << 8 | int(b[3])}
+	w, hh := be(h[16:20]), be(h[20:24])
+	return w > 0 && hh > 0 && w <= max_pixels && hh <= max_pixels && w * hh <= max_pixels
+}
+
 // Non-premultiplied ARGB pixels (as in StatusNotifierItem pixmaps after
-// byte-swapping). The data is copied.
-image_from_argb :: proc(pixels: []u32, w, h: i32) -> Image {
-	if w <= 0 || h <= 0 || len(pixels) < int(w * h) do return 0
+// byte-swapping). The data is copied; images larger than max_side are shrunk to
+// it, since these are icons and may come from any program.
+image_from_argb :: proc(pixels: []u32, w, h: i32, max_side: i32 = 256) -> Image {
+	pixels, w, h := pixels, w, h
+	if w <= 0 || h <= 0 || int(w) * int(h) > len(pixels) do return 0
+	if max(w, h) > max_side {
+		step := (max(w, h) + max_side - 1) / max_side
+		nw, nh := max(w / step, 1), max(h / step, 1)
+		small := make([]u32, int(nw) * int(nh), context.temp_allocator)
+		for y in 0 ..< nh do for x in 0 ..< nw {
+			small[int(y) * int(nw) + int(x)] = pixels[int(min(y * step + step / 2, h - 1)) * int(w) + int(min(x * step + step / 2, w - 1))]
+		}
+		pixels, w, h = small, nw, nh
+	}
 	pic := tvg.picture_new()
 	if tvg.picture_load_raw(pic, raw_data(pixels), u32(w), u32(h), .ARGB8888S, true) != .SUCCESS {
 		tvg.paint_unref(pic, true)
@@ -202,6 +237,8 @@ icon_lookup :: proc(name: string, extra_dir := "") -> string {
 			}
 		}
 	}
+	// names can come from other programs, so the cache must not grow forever
+	if len(icon_cache) >= 4096 do return strings.clone(found, context.temp_allocator)
 	icon_cache[strings.clone(key)] = strings.clone(found)
 	return icon_cache[key]
 }

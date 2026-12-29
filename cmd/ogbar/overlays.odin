@@ -84,6 +84,7 @@ toasts: struct {
 	win: ^shell.Window,
 	ids: [dynamic]u32, // shown, oldest first
 	expires: map[u32]time.Tick, // when each one goes; a replacement extends it
+	timer:   ^shell.Timer,      // for the earliest of them
 }
 
 TOAST_W :: 360
@@ -103,34 +104,47 @@ on_notification :: proc(n: ^notifd.Notification) {
 	shown := false // replaced while showing: restart its timer
 	for id in toasts.ids do if id == n.id do shown = true
 	if !shown do append(&toasts.ids, n.id)
-	for len(toasts.ids) > max(config.toast_limit, 1) do ordered_remove(&toasts.ids, 0)
+	for len(toasts.ids) > max(config.toast_limit, 1) {
+		delete_key(&toasts.expires, toasts.ids[0])
+		ordered_remove(&toasts.ids, 0)
+	}
 	timeout := n.timeout_ms if n.timeout_ms > 0 else i32(config.toast_timeout_ms)
 	delete_key(&toasts.expires, n.id)
 	if n.urgency != .Critical && n.timeout_ms != 0 {
 		toasts.expires[n.id] = time.tick_add(time.tick_now(), time.Duration(timeout) * time.Millisecond)
-		shell.later(time.Duration(timeout) * time.Millisecond, proc(user: rawptr) {
-			id := u32(uintptr(user))
-			// not if a replacement moved the deadline (it has its own timer)
-			if at, ok := toasts.expires[id]; ok && time.tick_since(at) >= 0 do toast_remove(id)
-		}, rawptr(uintptr(n.id)))
 	}
 	toasts_layout()
 }
 
-toast_remove :: proc(id: u32) {
-	delete_key(&toasts.expires, id)
-	for t, i in toasts.ids do if t == id {
-		ordered_remove(&toasts.ids, i)
-		break
-	}
-	toasts_layout()
+// Arms the one timer for the next toast to expire. (One timer each would let a
+// program that floods us with notifications use up our file descriptors.)
+toasts_arm :: proc() {
+	shell.timer_stop(toasts.timer)
+	toasts.timer = nil
+	if len(toasts.expires) == 0 do return
+	now := time.tick_now()
+	next := max(time.Duration)
+	for _, at in toasts.expires do next = min(next, time.tick_diff(now, at))
+	toasts.timer = shell.timer_start(max(next, 0) + time.Millisecond, proc(t: ^shell.Timer) {
+		#reverse for id, i in toasts.ids {
+			if at, ok := toasts.expires[id]; ok && time.tick_since(at) >= 0 {
+				delete_key(&toasts.expires, id)
+				ordered_remove(&toasts.ids, i)
+			}
+		}
+		toasts_layout()
+	}, repeat = false)
 }
 
 toasts_layout :: proc() {
 	// drop ones dismissed elsewhere
 	for i := len(toasts.ids) - 1; i >= 0; i -= 1 {
-		if n, _ := notifd.find(toasts.ids[i]); n == nil do ordered_remove(&toasts.ids, i)
+		if n, _ := notifd.find(toasts.ids[i]); n == nil {
+			delete_key(&toasts.expires, toasts.ids[i])
+			ordered_remove(&toasts.ids, i)
+		}
 	}
+	toasts_arm()
 	if len(toasts.ids) == 0 {
 		if toasts.win != nil do shell.window_close(toasts.win)
 		return

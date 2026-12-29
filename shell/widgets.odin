@@ -13,7 +13,7 @@ label :: proc(ctx: ^mu.Context, r: mu.Rect, text: string, color: mu.Color, font:
 	old_col, old_font := ctx.style.colors[.TEXT], ctx.style.font
 	ctx.style.colors[.TEXT] = color
 	if font != nil do ctx.style.font = font
-	mu.draw_control_text(ctx, text, r, .TEXT, opt)
+	mu.draw_control_text(ctx, clip_text(text, MAX_TEXT), r, .TEXT, opt)
 	ctx.style.colors[.TEXT], ctx.style.font = old_col, old_font
 }
 
@@ -140,6 +140,7 @@ Ellipsis :: enum {End, Middle}
 // Shortens s with "…" so it fits in max_w logical px.
 fit_text :: proc(s: string, max_w: i32, font: mu.Font = nil, where_ := Ellipsis.End) -> string {
 	if max_w <= 0 do return ""
+	s := clip_text(s, MAX_TEXT)
 	if text_width(s, font) <= max_w do return s
 	runes := utf8_runes(s)
 	lo, hi := 0, len(runes)

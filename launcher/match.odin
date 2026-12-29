@@ -133,7 +133,7 @@ usage_add :: proc(key: string) {
 		fmt.sbprintf(&b, "%d %d %s\n", h.count, h.last, k)
 	}
 	path := history_path()
-	os.make_directory_all(os.dir(path))
+	os.make_directory_all(os.dir(path), {.Read_User, .Write_User, .Execute_User})
 	tmp := fmt.tprintf("%s.new", path)
-	if os.write_entire_file(tmp, strings.to_string(b)) == nil do os.rename(tmp, path)
+	if os.write_entire_file(tmp, strings.to_string(b), {.Read_User, .Write_User}) == nil do os.rename(tmp, path)
 }

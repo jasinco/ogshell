@@ -119,7 +119,7 @@ To try every module at once: `odin build cmd/ogbar -define:OGBAR_DEMO=true -out:
 
 **Notifications** only work when no other daemon (mako, dunst, swaync, …) owns `org.freedesktop.Notifications`. Otherwise the module shows a crossed-out bell, and the centre explains why. The **tray** registers as a host with an existing `StatusNotifierWatcher`, or becomes the watcher itself, and takes over if the watcher exits.
 
-**Weather** is off by default, because it makes network requests: set `weather_location` to `{city = "Taipei"}`, `{lat = 25.03, lon = 121.56}` or `{current = true}` (IP geolocation through ip-api.com). Forecasts come from Open-Meteo every 30 minutes.
+**Weather** is off by default, because it makes network requests: set `weather_location` to `{city = "Taipei"}`, `{lat = 25.03, lon = 121.56}` or `{current = true}` (IP geolocation through ip-api.com, over unencrypted HTTP). Forecasts come from Open-Meteo every 30 minutes.
 
 **IPC**: `ogbar msg <command>`, the same commands as ashell, plus a few:
 
