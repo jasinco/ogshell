@@ -1,8 +1,10 @@
 package ogbar
 
-// The configuration, as code. Defaults mirror ~/.config/ashell/config.toml
-// (Kanso palette, CommitMonoAlt1, Workspaces | Tempo | SystemInfo Tray
-// [Privacy Settings]). Rebuild after changing it.
+// The defaults, as code. ~/.config/ogbar/config.dln changes the colours and
+// most of the display options without a rebuild (config_file.odin); commands,
+// weather, time zones and custom modules are only set here. They mirror
+// ~/.config/ashell/config.toml (Kanso palette, CommitMonoAlt1, Workspaces |
+// Tempo | SystemInfo Tray [Privacy Settings]).
 
 import mu "vendor:microui"
 
@@ -134,7 +136,11 @@ Config :: struct {
 	osd_timeout_ms:   int,
 
 	// appearance
-	menu_backdrop:    u8,   // 0..255 dim behind open menus
+	radius:           f32, // of pills and buttons; menus and toasts scale with it
+	spacing:          i32, // between pills
+	pill_padding:     i32, // inside each pill, left and right
+	pill_margin:      i32, // above and below each pill
+	menu_backdrop:    f32, // 0..1 dim behind open menus
 	bar_opacity:      f32,
 	menu_opacity:     f32,
 	animation:        f32, // multiplies every duration: 1 = normal, 2 = slower, 0 = none
@@ -202,7 +208,11 @@ config := Config {
 	osd            = true,
 	osd_timeout_ms = 1500,
 
-	menu_backdrop = 64, // 0.25
+	radius        = 6,
+	spacing       = 6,
+	pill_padding  = 4,
+	pill_margin   = 3,
+	menu_backdrop = 0.25,
 	bar_opacity   = 1.0,
 	menu_opacity  = 0.92,
 	animation     = 1,
@@ -241,6 +251,10 @@ hex :: proc "contextless" (rgb: u32, a: u8 = 255) -> mu.Color {
 
 with_alpha :: proc(c: mu.Color, opacity: f32) -> mu.Color {
 	return {c.r, c.g, c.b, u8(f32(c.a) * clamp(opacity, 0, 1))}
+}
+
+backdrop :: proc() -> u8 {
+	return u8(config.menu_backdrop * 255 + 0.5)
 }
 
 // --- icons (Nerd Font, Material Design range) ------------------------------

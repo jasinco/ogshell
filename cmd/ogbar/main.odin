@@ -1,6 +1,8 @@
 // ogbar — a status bar with the features of ashell, built on ../../shell.
 //
-// The configuration is config.odin (defaults mirror ~/.config/ashell).
+// ~/.config/ogbar/config.dln sets the colours and display options.
+//   config.odin    the defaults (they mirror ~/.config/ashell)
+//   config_file.odin  reads, prints and reloads config.dln
 //   bar.odin       the modules drawn in the bar
 //   menus.odin     the menus they open (system info, calendar/weather, tray,
 //                  media, notifications, updates)
@@ -12,7 +14,7 @@
 // IPC, like ashell's: ogbar msg toggle-visibility | volume-up | volume-down |
 // volume-toggle-mute | microphone-up | microphone-down |
 // microphone-toggle-mute | brightness-up | brightness-down |
-// toggle-airplane-mode | toggle-idle-inhibitor | launcher | outputs
+// toggle-airplane-mode | toggle-idle-inhibitor | launcher | outputs | reload
 package ogbar
 
 import "core:c/libc"
@@ -89,6 +91,12 @@ main :: proc() {
 		mem.tracking_allocator_init(&track, context.allocator)
 		context.allocator = mem.tracking_allocator(&track)
 	}
+	when DEMO do demo_config()
+	if len(os.args) < 2 || os.args[1] != "msg" do config_load()
+	if len(os.args) >= 2 && os.args[1] == "--print-config" {
+		fmt.print(config_print(config, theme))
+		return
+	}
 	code := shell.run({
 		app_id         = "ogbar",
 		font           = config.font,
@@ -140,24 +148,9 @@ uses_indicator :: proc(i: Settings_Indicator) -> bool {
 }
 
 setup :: proc() {
-	when DEMO do demo_config()
 	track_report()
-	base := strings.split(config.font, ",", context.temp_allocator)[0]
-	app.bold  = shell.font_create(fmt.tprintf("%s:weight=bold", base), config.font_size)
-	app.big   = shell.font_create(fmt.tprintf("%s:weight=bold", base), config.font_size + 3)
-	app.huge  = shell.font_create(config.font, config.font_size * 2.2)
-	app.small = shell.font_create(config.font, config.font_size - 2)
-
-	shell.set_animation_scale(config.animation)
-	launcher.init({
-		font      = config.font,
-		font_size = config.font_size + 1,
-		backdrop  = config.menu_backdrop,
-		theme     = launcher.Theme {
-			bg = with_alpha(theme.bg, config.menu_opacity), field = theme.neutral, selected = theme.strong,
-			text = theme.text, dim = theme.dim, accent = theme.primary, error = theme.danger,
-		},
-	})
+	apply_look()
+	config_watch()
 
 	for name in config.timezones {
 		tz, _ := timezone.region_load(name if name != "" else "local")
@@ -174,35 +167,73 @@ setup :: proc() {
 		else do fmt.eprintfln("ogbar: bad tray_blocklist regex %q", p)
 	}
 
-	// services: only what the configured modules need
 	niri.start()
-	if uses(.SystemInfo) {
-		sysinfo.start(time.Duration(config.sysinfo_interval) * time.Second, config.disk_mounts, config.temp_sensor)
-	}
-	if uses(.Settings) || uses(.Privacy) {
-		audio.start()
-		network.start()
-		power.start()
-		if uses_indicator(.Bluetooth) do bluetooth.start()
-	}
-	if uses(.Privacy) do privacy.start()
-	if uses(.Tray) {
-		tray.symbolic_color = theme.text
-		tray.start()
-	}
-	if uses(.MediaPlayer) do mpris.start()
-	if uses(.Notifications) {
-		app.notif_ok = notifd.start(on_notification)
-		if !app.notif_ok do fmt.eprintln("ogbar: another notification daemon is running; Notifications only shows that")
-	}
-	if uses(.Tempo) {
-		if loc, ok := config.weather_location.?; ok do weather.start(loc, .Fahrenheit if config.fahrenheit else .Celsius, config.wind_unit)
-	}
-	if uses(.Updates) do updates_start()
+	start_services()
 	customs_start()
 
 	// the clock ticks on the second
 	shell.timer_start(time.Second, proc(t: ^shell.Timer) {shell.redraw_all()}, align = true)
+}
+
+// Fonts, colours and sizes that are not read from config and theme at each
+// frame. Again after a reload.
+apply_look :: proc() {
+	base := strings.split(config.font, ",", context.temp_allocator)[0]
+	bold := fmt.tprintf("%s:weight=bold", base)
+	shell.font_set(shell.default_font(), config.font, config.font_size)
+	shell.font_put(&app.bold,  bold, config.font_size)
+	shell.font_put(&app.big,   bold, config.font_size + 3)
+	shell.font_put(&app.huge,  config.font, config.font_size * 2.2)
+	shell.font_put(&app.small, config.font, config.font_size - 2)
+
+	shell.set_animation_scale(config.animation)
+	launcher.init({
+		font      = config.font,
+		font_size = config.font_size + 1,
+		backdrop  = backdrop(),
+		theme     = launcher.Theme {
+			bg = with_alpha(theme.bg, config.menu_opacity), field = theme.neutral, selected = theme.strong,
+			text = theme.text, dim = theme.dim, accent = theme.primary, error = theme.danger,
+		},
+	})
+	tray.set_symbolic_color(theme.text)
+	for b in app.bars {
+		b.win.background = with_alpha(theme.bg, config.bar_opacity)
+		b.win.widget_radius = config.radius
+	}
+}
+
+// Starts what the configured modules need and is not running yet. A service
+// whose module is gone keeps running until ogbar restarts.
+start_services :: proc() {
+	Service :: enum {Sysinfo, Panel, Bluetooth, Privacy, Tray, Media, Notifications, Weather, Updates}
+	@(static) started: bit_set[Service]
+	need :: proc(s: Service, wanted: bool) -> bool {
+		if !wanted || s in started do return false
+		started += {s}
+		return true
+	}
+	if need(.Sysinfo, uses(.SystemInfo)) {
+		sysinfo.start(time.Duration(config.sysinfo_interval) * time.Second, config.disk_mounts, config.temp_sensor)
+	}
+	panel := uses(.Settings) || uses(.Privacy)
+	if need(.Panel, panel) {
+		audio.start()
+		network.start()
+		power.start()
+	}
+	if need(.Bluetooth, panel && uses_indicator(.Bluetooth)) do bluetooth.start()
+	if need(.Privacy, uses(.Privacy)) do privacy.start()
+	if need(.Tray, uses(.Tray)) do tray.start()
+	if need(.Media, uses(.MediaPlayer)) do mpris.start()
+	if need(.Notifications, uses(.Notifications)) {
+		app.notif_ok = notifd.start(on_notification)
+		if !app.notif_ok do fmt.eprintln("ogbar: another notification daemon is running; Notifications only shows that")
+	}
+	if loc, ok := config.weather_location.?; need(.Weather, ok && uses(.Tempo)) {
+		weather.start(loc, .Fahrenheit if config.fahrenheit else .Celsius, config.wind_unit)
+	}
+	if need(.Updates, uses(.Updates)) do updates_start()
 }
 
 // ---------------------------------------------------------------------------
@@ -253,7 +284,7 @@ bar_open :: proc(o: ^shell.Output) {
 		height         = config.height,
 		exclusive_zone = config.height,
 		background     = with_alpha(theme.bg, config.bar_opacity),
-		widget_radius  = 6,
+		widget_radius  = config.radius,
 		draw           = draw_bar,
 		user           = bar,
 		closed         = proc(w: ^shell.Window) {
@@ -358,12 +389,16 @@ ipc :: proc(args: []string) -> string {
 		if !launcher.toggle(args[1] if len(args) > 1 else "", args[2] if len(args) > 2 else "") {
 			return fmt.tprintf("error: no launcher folder %q", args[1])
 		}
+	case "reload":
+		if problems := config_reload(); len(problems) > 0 {
+			return fmt.tprintf("error: %s", strings.join(problems, "\n", context.temp_allocator))
+		}
 	case "outputs":
 		b := strings.builder_make(context.temp_allocator)
 		for o in shell.outputs() do fmt.sbprintfln(&b, "%s\t%dx%d\t%s", o.name, o.width, o.height, o.description)
 		return strings.to_string(b)
 	case:
-		return fmt.tprintf("error: unknown command %q (try: toggle-visibility, set-visibility, volume-up, volume-down, volume-toggle-mute, microphone-up, microphone-down, microphone-toggle-mute, brightness-up, brightness-down, toggle-airplane-mode, toggle-idle-inhibitor, menu, launcher, outputs, ping, quit)", args[0])
+		return fmt.tprintf("error: unknown command %q (try: toggle-visibility, set-visibility, volume-up, volume-down, volume-toggle-mute, microphone-up, microphone-down, microphone-toggle-mute, brightness-up, brightness-down, toggle-airplane-mode, toggle-idle-inhibitor, menu, launcher, outputs, reload, ping, quit)", args[0])
 	}
 	return "ok"
 }

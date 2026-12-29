@@ -46,7 +46,7 @@ osd_show :: proc(icon: string, value: f32, text: string) {
 			width         = 280,
 			height        = 52,
 			background    = with_alpha(theme.bg, config.osd_opacity),
-			corner_radius = 26,
+			corner_radius = min(config.radius * 5, 26),
 			enter_ms      = 100,
 			exit_ms       = 180,
 			draw          = draw_osd,
@@ -199,7 +199,7 @@ toasts_layout :: proc() {
 		margin        = margin,
 		width         = TOAST_W,
 		height        = h,
-		widget_radius = 6,
+		widget_radius = config.radius,
 		draw          = draw_toasts,
 		closed        = proc(w: ^shell.Window) {
 			toasts.win = nil
@@ -242,7 +242,7 @@ draw_toasts :: proc(w: ^shell.Window, ctx: ^mu.Context) {
 		y := i32(at + 0.5)
 		if bottom do y = w.size.y - y - h
 		r := mu.Rect{x, y, w.size.x, h}
-		shell.set_radius(ctx, 12)
+		shell.set_radius(ctx, config.radius * 2)
 		mu.draw_rect(ctx, r, with_alpha(theme.bg, config.toast_opacity))
 		shell.set_radius(ctx, -1)
 		inner := Col{ctx = ctx, x = x + TOAST_PAD, w = w.size.x - TOAST_PAD * 2, y = y + TOAST_PAD, gap = 0}

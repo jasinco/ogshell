@@ -47,7 +47,7 @@ menu_toggle :: proc(bar: ^Bar, kind: Menu_Kind, x: i32) {
 	if kind == .Settings do custom_buttons_refresh()
 	app.menu = shell.menu_open(bar.output, {
 		namespace     = "ogbar-menu",
-		widget_radius = 6,
+		widget_radius = config.radius,
 		enter_ms      = 140,
 		exit_ms       = 110,
 		slide         = {0, -10 if config.position == .Top else 10},
@@ -59,7 +59,7 @@ menu_toggle :: proc(bar: ^Bar, kind: Menu_Kind, x: i32) {
 			on_menu_closed()
 			shell.redraw_all()
 		},
-	}, config.menu_backdrop)
+	}, backdrop())
 	shell.redraw_all()
 }
 
@@ -106,7 +106,7 @@ draw_menu :: proc(w: ^shell.Window, ctx: ^mu.Context) {
 	ph := app.menu_h
 	if app.menu_measured do ph = i32(shell.animate(ctx, "menu-height", f32(ph)) + 0.5)
 	y := bar_h + 6 if config.position == .Top else w.size.y - bar_h - 6 - ph
-	panel := shell.menu_panel(w, ctx, app.menu_x, y, pw, ph, with_alpha(theme.bg, config.menu_opacity), 12)
+	panel := shell.menu_panel(w, ctx, app.menu_x, y, pw, ph, with_alpha(theme.bg, config.menu_opacity), config.radius * 2)
 	// a hairline border so the panel reads on light backgrounds
 	c := Col{ctx = ctx, x = panel.x + MENU_PAD, w = panel.w - MENU_PAD * 2, y = panel.y + MENU_PAD, gap = 6}
 
@@ -234,7 +234,7 @@ core_grid :: proc(c: ^Col, cores: []sysinfo.Core) {
 	h := clamp((c.w - GAP * (cols - 1)) / cols, 12, 24)
 	grid := next(c, rows * h + (rows - 1) * GAP)
 
-	shell.set_radius(c.ctx, 3)
+	shell.set_radius(c.ctx, config.radius / 2)
 	defer shell.set_radius(c.ctx, -1)
 	for core, i in cores {
 		col, row := i32(i) % cols, i32(i) / cols
@@ -306,7 +306,7 @@ draw_calendar :: proc(c: ^Col) {
 		r := mu.Rect{gx + i32(cell % 7) * cols, grid.y + i32(cell / 7) * 28, cols, 26}
 		today := app.cal_offset == 0 && d == int(now.day)
 		if today {
-			shell.set_radius(c.ctx, 13)
+			shell.set_radius(c.ctx, min(config.radius * 3, 13))
 			mu.draw_rect(c.ctx, shell.center(r, 30, 26), theme.primary)
 			shell.set_radius(c.ctx, -1)
 		}

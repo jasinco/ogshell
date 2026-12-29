@@ -170,7 +170,7 @@ tile :: proc(c: ^Col, t: Tile, col: ^int, row: ^mu.Rect) -> (bool, bool) {
 	if t.chevron do main.w -= 30
 	fill := theme.primary if t.on else theme.neutral
 	fg := theme.primary_text if t.on else theme.text
-	shell.set_radius(c.ctx, 10)
+	shell.set_radius(c.ctx, config.radius * 5 / 3)
 	mu.draw_rect(c.ctx, r, fill)
 	shell.set_radius(c.ctx, -1)
 	clicked := .LEFT in hit(c.ctx, main, t.id)
@@ -438,7 +438,7 @@ draw_password :: proc(c: ^Col) {
 	}
 	tw := r.w - 90
 	fr := mu.Rect{r.x + 8, r.y, tw, r.h}
-	shell.set_radius(ctx, 6)
+	shell.set_radius(ctx, config.radius)
 	mu.draw_rect(ctx, fr, theme.weak)
 	shell.set_radius(ctx, -1)
 	n := strings.rune_count(string(settings.pw[:settings.pw_len]))

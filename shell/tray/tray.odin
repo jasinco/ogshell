@@ -65,7 +65,7 @@ State :: struct {
 state: State
 
 // Symbolic icons (*-symbolic) are drawn in this colour; set it to the bar's
-// text colour before start().
+// text colour before start(), or with set_symbolic_color later.
 symbolic_color := mu.Color{230, 230, 230, 255}
 
 @(private) svc: struct {
@@ -73,6 +73,12 @@ symbolic_color := mu.Color{230, 230, 230, 255}
 	host_name: string,
 	registered: [dynamic]string, // as watcher: "service/path" of each item
 	hosts:     int,
+}
+
+set_symbolic_color :: proc(c: mu.Color) {
+	if symbolic_color == c do return
+	symbolic_color = c
+	for it in state.items do load_props(it)
 }
 
 start :: proc(changed: proc() = nil) {

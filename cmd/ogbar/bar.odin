@@ -22,10 +22,6 @@ import "../../shell/sysinfo"
 import "../../shell/tray"
 import "../../shell/weather"
 
-PILL_INSET :: 3 // above and below each pill
-PILL_PAD   :: 4 // inside each pill, left and right
-SLOT_GAP   :: 6
-
 // Lays out items along a pill. In the measuring pass nothing is drawn and
 // no clicks happen; only the width is summed.
 Strip :: struct {
@@ -71,10 +67,10 @@ draw_bar :: proc(w: ^shell.Window, ctx: ^mu.Context) {
 	cw := section_width(ctx, bar, config.center, full)
 	rw := section_width(ctx, bar, config.right, full)
 
-	draw_section(ctx, bar, config.left, SLOT_GAP, full)
-	draw_section(ctx, bar, config.right, full.w - rw - SLOT_GAP, full)
+	draw_section(ctx, bar, config.left, config.spacing, full)
+	draw_section(ctx, bar, config.right, full.w - rw - config.spacing, full)
 	// centre it, but never over the sides
-	cx := clamp((full.w - cw) / 2, lw + SLOT_GAP * 2, max(full.w - rw - cw - SLOT_GAP * 2, lw + SLOT_GAP * 2))
+	cx := clamp((full.w - cw) / 2, lw + config.spacing * 2, max(full.w - rw - cw - config.spacing * 2, lw + config.spacing * 2))
 	draw_section(ctx, bar, config.center, cx, full)
 }
 
@@ -82,15 +78,15 @@ section_width :: proc(ctx: ^mu.Context, bar: ^Bar, slots: []Slot, full: mu.Rect)
 	total: i32
 	for slot in slots {
 		w := slot_width(ctx, bar, slot, full)
-		if w > 0 do total += w + SLOT_GAP
+		if w > 0 do total += w + config.spacing
 	}
-	return max(total - SLOT_GAP, 0)
+	return max(total - config.spacing, 0)
 }
 
 slot_width :: proc(ctx: ^mu.Context, bar: ^Bar, slot: Slot, full: mu.Rect) -> i32 {
-	s := Strip{ctx = ctx, bar = bar, measuring = true, y = PILL_INSET, h = full.h - PILL_INSET * 2}
+	s := Strip{ctx = ctx, bar = bar, measuring = true, y = config.pill_margin, h = full.h - config.pill_margin * 2}
 	for m in slot do module(&s, m)
-	return s.w + PILL_PAD * 2 if s.w > 0 else 0
+	return s.w + config.pill_padding * 2 if s.w > 0 else 0
 }
 
 draw_section :: proc(ctx: ^mu.Context, bar: ^Bar, slots: []Slot, x: i32, full: mu.Rect) {
@@ -98,13 +94,13 @@ draw_section :: proc(ctx: ^mu.Context, bar: ^Bar, slots: []Slot, x: i32, full: m
 	for slot in slots {
 		w := slot_width(ctx, bar, slot, full)
 		if w == 0 do continue
-		pill := mu.Rect{x, PILL_INSET, w, full.h - PILL_INSET * 2}
-		shell.set_radius(ctx, 6)
+		pill := mu.Rect{x, config.pill_margin, w, full.h - config.pill_margin * 2}
+		shell.set_radius(ctx, config.radius)
 		mu.draw_rect(ctx, pill, theme.weak)
 		shell.set_radius(ctx, -1)
-		s := Strip{ctx = ctx, bar = bar, x = x + PILL_PAD, y = pill.y, h = pill.h}
+		s := Strip{ctx = ctx, bar = bar, x = x + config.pill_padding, y = pill.y, h = pill.h}
 		for m in slot do module(&s, m)
-		x += w + SLOT_GAP
+		x += w + config.spacing
 	}
 }
 
@@ -381,7 +377,7 @@ mod_tray :: proc(s: ^Strip) {
 			shell.label(s.ctx, r, initial, theme.text)
 		}
 		if it.status == .Needs_Attention {
-			shell.set_radius(s.ctx, 3)
+			shell.set_radius(s.ctx, config.radius / 2)
 			mu.draw_rect(s.ctx, {ir.x + ir.w - 3, ir.y - 1, 6, 6}, theme.danger)
 			shell.set_radius(s.ctx, -1)
 		}
@@ -653,7 +649,7 @@ mod_custom :: proc(s: ^Strip, name: string) {
 		if cm.alert {
 			r := mu.Rect{s.x + s.w - 6, s.y + 4, 6, 6}
 			if !s.measuring {
-				shell.set_radius(s.ctx, 3)
+				shell.set_radius(s.ctx, config.radius / 2)
 				mu.draw_rect(s.ctx, r, theme.danger)
 				shell.set_radius(s.ctx, -1)
 			}

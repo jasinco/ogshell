@@ -76,7 +76,9 @@ DEFAULT_THEME :: Theme {
 	next_id:   int,
 }
 
+// Call it again to change the options.
 init :: proc(o: Options) {
+	dir := opts.dir
 	opts = o
 	if opts.font == "" do opts.font = "sans-serif"
 	if opts.font_size == 0 do opts.font_size = 14
@@ -85,12 +87,12 @@ init :: proc(o: Options) {
 	if opts.key_debounce == 0 do opts.key_debounce = 40
 	if opts.key_repeat == 0 do opts.key_repeat = 80
 	if opts.key_repeat_delay == 0 do opts.key_repeat_delay = 250
-	if opts.dir == "" do opts.dir = config_dir()
+	if opts.dir == "" do opts.dir = dir if dir != "" else config_dir()
 	theme = opts.theme.? or_else DEFAULT_THEME
 	base := strings.split(opts.font, ",", context.temp_allocator)[0]
-	fonts.normal = shell.font_create(opts.font, opts.font_size)
-	fonts.bold = shell.font_create(fmt.tprintf("%s:weight=bold", base), opts.font_size)
-	fonts.small = shell.font_create(opts.font, opts.font_size - 3)
+	shell.font_put(&fonts.normal, opts.font, opts.font_size)
+	shell.font_put(&fonts.bold, fmt.tprintf("%s:weight=bold", base), opts.font_size)
+	shell.font_put(&fonts.small, opts.font, opts.font_size - 3)
 }
 
 is_open :: proc() -> bool {return st.win != nil}

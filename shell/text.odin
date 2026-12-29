@@ -37,6 +37,24 @@ font_create :: proc(pattern: string, size: f32) -> mu.Font {
 	return mu.Font(f)
 }
 
+// Changes a font everywhere it is used. Not from a draw callback.
+font_set :: proc(font: mu.Font, pattern: string, size: f32) {
+	spec := cast(^Font_Spec)font
+	if string(spec.pattern) == pattern && spec.size == size do return
+	delete(spec.pattern)
+	spec.pattern = strings.clone_to_cstring(pattern)
+	spec.size = size
+	width_cache_clear()
+	for e in spec.cache do fcft.destroy(e.font)
+	clear(&spec.cache)
+}
+
+// Creates the font the first time, changes it after that.
+font_put :: proc(font: ^mu.Font, pattern: string, size: f32) {
+	if font^ == nil do font^ = font_create(pattern, size)
+	else do font_set(font^, pattern, size)
+}
+
 default_font :: proc() -> mu.Font {
 	return mu.Font(S.default_font)
 }

@@ -6,7 +6,7 @@ The programs built with it are in `cmd/`:
 
 | Program | What it is |
 |---|---|
-| `cmd/ogbar` | a status bar with the features of [ashell](https://github.com/MalpenZibo/ashell) (v0.12), configured in `cmd/ogbar/config.odin` with the defaults taken from `~/.config/ashell/config.toml` |
+| `cmd/ogbar` | a status bar with the features of [ashell](https://github.com/MalpenZibo/ashell) (v0.12), configured in `~/.config/ogbar/config.dln`, with the defaults taken from `~/.config/ashell/config.toml` |
 | `cmd/minibar` | a small example bar in one file: workspaces, window title, clock with a calendar popup, load, memory, battery |
 | `cmd/oglaunch` | the program launcher on its own |
 
@@ -88,7 +88,31 @@ Ctrl-C (SIGINT) kills it without cleanup. The compositor removes the surfaces wh
 
 ## ogbar
 
-Everything is configured in `cmd/ogbar/config.odin` (a `Config` struct literal and a `Theme`; rebuild after changing it). The defaults mirror your ashell config: the Kanso palette, CommitMonoAlt1, a solid bar at the top on every output, and the modules `Workspaces | Tempo | SystemInfo, Tray, [Privacy, Settings]`. A slot that lists several modules is drawn as one pill.
+Colours and display options are set in `~/.config/ogbar/config.dln` (or `$XDG_CONFIG_HOME/ogbar/`), and saving the file applies them. To start from a file with every setting and its current value:
+
+```sh
+mkdir -p ~/.config/ogbar
+ogbar --print-config > /tmp/config.dln && mv /tmp/config.dln ~/.config/ogbar/
+```
+
+or write only what you want to change; the rest keeps its default:
+
+```
+colors.primary: "#E46876"   # colours need quotes: # starts a comment
+bar: {
+  height: 34
+  radius: 0
+}
+modules.right: ["SystemInfo", "Tray", ["Privacy", "Settings"]]   # [a, b] = one pill
+display.thresholds.cpu: [50, 90]
+```
+
+- The format is [DeLiN](https://delin-lang.github.io/delin/), a superset of JSON. [`examples/ogbar/config.dln`](examples/ogbar/config.dln) lists all settings with their defaults: `colors`, `opacity`, `bar` (position, height, font, rounding, spacing, animation), `modules` and `display` (indicators, clock formats, thresholds, OSD, toasts).
+- A wrong value or an unknown name is skipped, and the rest of the file still applies. If the file can't be parsed at all, the bar keeps what it had. The messages go to stderr; `ogbar msg reload` applies the file again and shows them.
+- If `config.dln` is a symlink, changes to the file it points to are not noticed: use `ogbar msg reload`.
+- A reload closes the open menu. A service whose module was removed keeps running until ogbar restarts.
+- Commands, custom modules, weather, time zones and the remaining options are set in `cmd/ogbar/config.odin` (a `Config` struct literal); rebuild after changing it. The defaults of everything are there too. They mirror your ashell config: the Kanso palette, CommitMonoAlt1, a solid bar at the top on every output, and the modules `Workspaces | Tempo | SystemInfo, Tray, [Privacy, Settings]`.
+- The colours also apply to the launcher that ogbar opens, but not to `oglaunch`, `minibar` or `oglock`.
 
 To try every module at once: `odin build cmd/ogbar -define:OGBAR_DEMO=true -out:ogbar-demo`. It uses harmless stand-in commands for updates and custom modules.
 
@@ -134,6 +158,7 @@ To try every module at once: `odin build cmd/ogbar -define:OGBAR_DEMO=true -out:
 | `toggle-airplane-mode`, `toggle-idle-inhibitor` | |
 | `menu settings\|sysinfo\|tempo\|media\|notifications\|updates [page]` | open a menu without clicking; for settings, `page` is `output`, `input`, `wifi`, `bluetooth`, `vpn` or `power` |
 | `launcher [folder [query]]` | the [launcher](#the-launcher) |
+| `reload` | read `config.dln` again and list its mistakes |
 | `outputs`, `ping`, `quit` | |
 
 Bind them in niri's config, for example:
@@ -324,7 +349,8 @@ Rules of thumb:
 ```
 cmd/ogbar/                                 the ashell-style bar
   main.odin                                setup, bars, IPC, shared helpers
-  config.odin                              the configuration, theme and icons
+  config.odin                              the default configuration, theme and icons
+  config_file.odin                         reads and reloads ~/.config/ogbar/config.dln
   bar.odin                                 the bar modules
   menus.odin                               the menus
   settings.odin                            the settings panel
@@ -333,6 +359,7 @@ cmd/ogbar/                                 the ashell-style bar
 cmd/minibar/main.odin                      the small example bar
 cmd/oglaunch/main.odin                     the launcher as a program
 cmd/oglock/                                the screen locker: main (processes), ui, config
+delin/                                     parser for DeLiN (.dln) files
 launcher/                                  the launcher, shared by all three
   launcher.odin                            the window, keys and drawing
   items.odin                               items, levels, searching, running an item
@@ -573,6 +600,8 @@ The example shell was measured after the launcher and the calendar had been open
 
 With fcft, total resident memory is mostly fontconfig's memory-mapped font cache, which other programs share, so ogbar's own share (PSS) stays around 5 MB. Fallback fonts are only loaded when a character needs them, so showing CJK text or emoji raises memory by the size of those fonts.
 
+The launcher needs 10 to 20 MB more while it is open, mostly to decode icons. A second after a window closes, the toolkit gives freed memory back to the system (`trim_later` in `shell/shell.odin`), and `build.sh` sets `-define:DEFAULT_TEMP_ALLOCATOR_BACKING_SIZE=262144`, because every page touched in Odin's default 4 MB scratch blocks stays resident. Fair share after five launcher searches at 1.5×, in a nested niri, without and with both: `ogbar` 15 → 10 MB, `minibar` 14 → 9 MB, `oglaunch --daemon` 19 → 7 MB. `oglock` keeps the default blocks, since Odin wipes the block it keeps but not the ones it frees.
+
 Idle CPU, same 60 s: ogbar ~0.7 %, ashell ~0.5 %. `SHELL_PROFILE=1 ./ogbar` prints frames drawn and time spent drawing every 10 s (about 2 ms a frame on this laptop, ~1.3 frames a second idle).
 
 ### Checking for leaks
@@ -600,8 +629,6 @@ The ashell-style bar runs more services (D-Bus on two buses, NetworkManager, UPo
 - Only the first `wl_seat` is used. No touch or tablet input, no clipboard for microui's textbox (Ctrl+C/V stay inside the textbox).
 - Output changes after the first `done` (mode, scale) update the `Output` struct but don't call `output_added` again; windows follow scale changes through fractional-scale.
 - Compared with ashell: no tooltips (custom modules' `tooltip` is read but not shown), no Hyprland/Sway support (workspaces, title and layouts come from niri), no `KeyboardSubmap`, no scroll on menus with very long lists (lists are capped instead), no hover menus. The OSD only shows for IPC changes, as in ashell.
-The launcher needs 10 to 20 MB more while it is open, mostly to decode icons. A second after a window closes, the toolkit gives freed memory back to the system (`trim_later` in `shell/shell.odin`), and `build.sh` sets `-define:DEFAULT_TEMP_ALLOCATOR_BACKING_SIZE=262144`, because every page touched in Odin's default 4 MB scratch blocks stays resident. Fair share after five launcher searches at 1.5×, in a nested niri, without and with both: `ogbar` 15 → 10 MB, `minibar` 14 → 9 MB, `oglaunch --daemon` 19 → 7 MB. `oglock` keeps the default blocks, since Odin wipes the block it keeps but not the ones it frees.
-
 - Audio goes through `pactl` child processes instead of the native PulseAudio/PipeWire API, so each audio change starts a process (sliders are rate-limited to one change per 60 ms).
 - New Wi-Fi networks get a password only (WPA/WPA2/WPA3 personal); enterprise networks (802.1X, e.g. eduroam) need a saved connection made elsewhere, or a `wifi_more_cmd`.
 - Camera detection only sees processes of your own user.

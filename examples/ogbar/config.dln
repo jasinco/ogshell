@@ -1,0 +1,75 @@
+# ogbar's settings: ~/.config/ogbar/config.dln. Saving it applies it.
+# Anything left out keeps its default. "ogbar msg reload" lists mistakes.
+# The format is DeLiN: https://delin-lang.github.io/delin/
+
+# "#RRGGBB", or "#RRGGBBAA" with opacity
+colors: {
+  primary: "#7FB4CA"  # sliders, active tiles, icons that stand out
+  primary_text: "#14171D"  # on top of primary
+  bg: "#14171D"  # the bar, menus and toasts
+  weak: "#1F1F26"  # pills, input fields
+  neutral: "#22262D"  # tiles and buttons in menus
+  strong: "#393B44"  # under the pointer, empty part of sliders
+  stronger: "#4B4E57"  # pressed
+  text: "#C5C9C7"
+  dim: "#8A8E8C"  # less important text
+  success: "#98BB6C"
+  warning: "#DCA561"
+  danger: "#C34043"
+  workspaces: ["#98BB6C"]  # one per output, repeated
+}
+
+# 0 (invisible) to 1
+opacity: {
+  bar: 1
+  menu: 0.92
+  osd: 0.9
+  toast: 0.95
+  backdrop: 0.25  # how much the screen darkens behind a menu
+}
+
+bar: {
+  position: "Top"
+  height: 30
+  font: "CommitMonoAlt1,MartianMono Nerd Font Propo"  # fontconfig names, by preference
+  font_size: 13
+  radius: 6  # rounding of pills and buttons; menus and toasts scale with it
+  spacing: 6  # between pills
+  pill_padding: 4  # inside a pill, left and right
+  pill_margin: 3  # above and below a pill
+  animation: 1  # multiplies every duration: 2 = slower, 0 = none
+}
+
+# [a, b] inside a list puts modules in one pill.
+# Workspaces, WindowTitle, SystemInfo, KeyboardLayout, KeyboardSubmap, Tray, Tempo, Privacy, Settings, MediaPlayer, Notifications, Updates
+modules: {
+  left: ["Workspaces"]
+  center: ["Tempo"]
+  right: ["SystemInfo", "Tray", ["Privacy", "Settings"]]
+}
+
+display: {
+  # Cpu, Memory, MemorySwap, Disk, IpAddress, DownloadSpeed, UploadSpeed, Temperature
+  indicators: ["Cpu", "Memory", "Temperature"]  # SystemInfo
+  # IdleInhibitor, PowerProfile, Audio, Microphone, Bluetooth, Network, Vpn, Battery, Brightness, PeripheralBattery
+  settings_indicators: ["IdleInhibitor", "PowerProfile", "Audio", "Microphone", "Bluetooth", "Network", "Vpn", "Battery"]  # Settings
+  clock_formats: ["%a %d %b %H:%M", "%H:%M:%S", "%Y-%m-%d %H:%M"]  # Tempo: right click for the next one; the letters are strftime's
+  title_mode: "Title"  # WindowTitle
+  title_max_len: 150
+  battery_format: "IconAndPercentage"
+  battery_hide_when_full: false
+  fahrenheit: false
+  # [warning, danger]: where the colour changes. % and, for temp, °C
+  thresholds: {
+    cpu: [60, 80]
+    memory: [70, 85]
+    disk: [80, 90]
+    temp: [60, 80]
+  }
+  osd: true  # the volume and brightness popup
+  osd_timeout_ms: 1500
+  toast: true  # new notifications (needs the Notifications module)
+  toast_position: "TopRight"
+  toast_timeout_ms: 5000
+  toast_limit: 5
+}
