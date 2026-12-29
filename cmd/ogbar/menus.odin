@@ -195,7 +195,15 @@ draw_sysinfo_menu :: proc(c: ^Col) {
 	}
 	cpu := st.cpu * 100
 	freq := fmt.tprintf("%.0f%%  ·  %.2f GHz", cpu, st.cpu_ghz) if st.cpu_ghz > 0 else fmt.tprintf("%.0f%%", cpu)
-	bar(c, ICON.cpu, "CPU", freq, cpu, config.cpu_warn, config.cpu_alert)
+	if len(st.cores) > 0 {
+		r := next(c, 20)
+		shell.label(c.ctx, r, fmt.tprintf("%s  CPU", ICON.cpu), theme.text, opt = {})
+		shell.label(c.ctx, r, freq, theme.dim, opt = {.ALIGN_RIGHT})
+		core_grid(c, st.cores[:])
+		c.y += 4
+	} else {
+		bar(c, ICON.cpu, "CPU", freq, cpu, config.cpu_warn, config.cpu_alert)
+	}
 	bar(c, ICON.memory, "Memory", fmt.tprintf("%s / %s", bytes_text(st.mem_used), bytes_text(st.mem_total)), pct(st.mem_used, st.mem_total), config.mem_warn, config.mem_alert)
 	if st.swap_total > 0 {
 		bar(c, ICON.swap, "Swap", fmt.tprintf("%s / %s", bytes_text(st.swap_used), bytes_text(st.swap_total)), pct(st.swap_used, st.swap_total), config.mem_warn, config.mem_alert)
@@ -213,6 +221,34 @@ draw_sysinfo_menu :: proc(c: ^Col) {
 		kv(c, fmt.tprintf("%s  Upload", ICON.upload), rate_text(st.tx_bps))
 	} else {
 		kv(c, fmt.tprintf("%s  Network", ICON.ip), "offline")
+	}
+}
+
+// One block per core, filling up from the bottom as the core gets busier.
+core_grid :: proc(c: ^Col, cores: []sysinfo.Core) {
+	GAP :: 4
+	n := i32(len(cores))
+	per_row: i32 = 10 if n <= 40 else 16
+	rows := (n + per_row - 1) / per_row
+	cols := (n + rows - 1) / rows // as even as possible: 12 cores are 2 x 6
+	h := clamp((c.w - GAP * (cols - 1)) / cols, 12, 24)
+	grid := next(c, rows * h + (rows - 1) * GAP)
+
+	shell.set_radius(c.ctx, 3)
+	defer shell.set_radius(c.ctx, -1)
+	for core, i in cores {
+		col, row := i32(i) % cols, i32(i) / cols
+		// from the edges, so that rounding leaves no gap at the right
+		x0 := grid.x + col * (grid.w + GAP) / cols
+		x1 := grid.x + (col + 1) * (grid.w + GAP) / cols - GAP
+		r := mu.Rect{x0, grid.y + row * (h + GAP), x1 - x0, h}
+		mu.draw_rect(c.ctx, r, theme.strong)
+
+		v := core.usage * 100
+		fill := level_color(v, config.cpu_warn, config.cpu_alert) if v >= config.cpu_warn else theme.primary
+		fill = shell.animate_color(c.ctx, mu.get_id(c.ctx, fmt.tprintf("core-color%d", core.id)), fill)
+		level := shell.animate(c.ctx, fmt.tprintf("core%d", core.id), core.usage)
+		if fh := i32(level * f32(h) + 0.5); fh > 0 do mu.draw_rect(c.ctx, {r.x, r.y + h - fh, r.w, fh}, fill)
 	}
 }
 

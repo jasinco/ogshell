@@ -2,7 +2,8 @@
 // /proc and /sys.
 //
 //   sysinfo.start(5 * time.Second)
-//   sysinfo.state.cpu  // 0..1
+//   sysinfo.state.cpu    // 0..1
+//   sysinfo.state.cores  // the same per core
 package sysinfo
 
 import "core:os"
@@ -20,8 +21,15 @@ Disk :: struct {
 	used, total: u64, // bytes
 }
 
+Core :: struct {
+	id:          int, // N in cpuN; offline cores are missing
+	usage:       f32, // busy fraction since the last poll
+	busy, total: u64, // counters at the last poll
+}
+
 State :: struct {
 	cpu:         f32, // busy fraction since the last poll
+	cores:       [dynamic]Core, // logical cores, in the kernel's order
 	cpu_ghz:     f32, // average current frequency
 	mem_used:    u64, // bytes
 	mem_total:   u64,
@@ -72,21 +80,7 @@ refresh :: proc() {
 
 @(private)
 read_cpu :: proc() {
-	stat := shell.read_file("/proc/stat")
-	line, _ := strings.split_lines_iterator(&stat)
-	f := strings.fields(line, context.temp_allocator)
-	if len(f) < 5 do return
-	total, idle: u64
-	for v, i in f[1:] {
-		n, _ := strconv.parse_u64(v)
-		total += n
-		if i == 3 || i == 4 do idle += n // idle, iowait
-	}
-	busy := total - idle
-	if prev.total > 0 && total > prev.total {
-		state.cpu = f32(busy - prev.busy) / f32(total - prev.total)
-	}
-	prev.busy, prev.total = busy, total
+	parse_stat(shell.read_file("/proc/stat"))
 
 	sum: f64
 	n: int
@@ -98,6 +92,47 @@ read_cpu :: proc() {
 		n += 1
 	}
 	state.cpu_ghz = f32(sum / f64(n) / 1e6) if n > 0 else 0
+}
+
+// The "cpu" (all cores) and "cpuN" lines of /proc/stat, which come first.
+@(private)
+parse_stat :: proc(stat: string) {
+	stat := stat
+	n := 0
+	for line in strings.split_lines_iterator(&stat) {
+		if !strings.has_prefix(line, "cpu") do break
+		f := strings.fields(line, context.temp_allocator)
+		if len(f) < 5 do continue
+		total, idle: u64
+		for v, i in f[1:] {
+			t, _ := strconv.parse_u64(v)
+			total += t
+			if i == 3 || i == 4 do idle += t // idle, iowait
+		}
+		busy := total - idle
+		if f[0] == "cpu" {
+			state.cpu = usage(state.cpu, prev.busy, prev.total, busy, total)
+			prev.busy, prev.total = busy, total
+			continue
+		}
+		id, ok := strconv.parse_int(f[0][3:])
+		if !ok do continue
+		if n == len(state.cores) do append(&state.cores, Core{id = id})
+		c := &state.cores[n]
+		if c.id != id do c^ = {id = id} // a core went on- or offline: start over
+		c.usage = usage(c.usage, c.busy, c.total, busy, total)
+		c.busy, c.total = busy, total
+		n += 1
+	}
+	resize(&state.cores, n)
+}
+
+// The busy fraction between two readings; `old` if they can't tell (the first
+// one, or no time passed). iowait may go backwards, hence the checks.
+@(private)
+usage :: proc(old: f32, busy0, total0, busy, total: u64) -> f32 {
+	if total0 == 0 || total <= total0 || busy < busy0 do return old
+	return min(f32(busy - busy0) / f32(total - total0), 1)
 }
 
 // --- memory ---
