@@ -1,0 +1,362 @@
+// shell — a small toolkit for writing Wayland desktop shells in Odin,
+// in the spirit of Quickshell: you write the config as code, the toolkit
+// does Wayland, input, rendering and the event loop.
+//
+//   shell.run({
+//       app_id        = "ogbar",
+//       font          = "Noto Sans:weight=medium", font_size = 13,
+//       setup         = proc() { ... start services, timers ... },
+//       output_added  = proc(o: ^shell.Output) { shell.window_open({...}) },
+//       ipc           = proc(args: []string) -> string { ... },
+//   })
+//
+// What it gives you:
+//   - Outputs (screens) as they come and go           output.odin
+//   - Layer-shell windows (bars, panels, overlays)    window.odin
+//     and xdg popups anchored to them, with grabs
+//   - Pointer, scroll and keyboard input (xkb)        input.odin
+//   - microui for widgets, drawn by ThorVG (shapes)   render.odin
+//     and fcft (text, with font fallback)             text.odin
+//   - Timers, child processes, fd watches             sources.odin
+//   - An IPC socket: `<app> msg <args...>`            ipc.odin
+//
+// Everything runs on one thread. Callbacks may open and close windows,
+// start and stop timers and processes; anything closed is freed at the end
+// of the loop iteration, so pointers stay valid until the callback returns.
+package shell
+
+import "base:runtime"
+import "core:fmt"
+import "core:os"
+import "core:sys/linux"
+
+import mu "vendor:microui"
+
+import fcft "../bindings/fcft"
+import tvg "../bindings/thorvg"
+import wl "../deps/odin-wayland"
+import wp "../deps/odin-wayland/wp"
+import xdg "../deps/odin-wayland/xdg"
+import wlr "../protocols/wlr"
+import wpcs "../protocols/wpcs"
+import wpfs "../protocols/wpfs"
+
+Config :: struct {
+	app_id:         string, // default layer namespace and IPC socket name
+	font:           string, // fontconfig pattern of the default font
+	font_size:      f32,    // logical px
+
+	// Called once after Wayland is up, before any output is announced.
+	setup:          proc(),
+	// Called for every output, the ones present at startup included.
+	output_added:   proc(o: ^Output),
+	// Called before an output goes away. Windows on it are closed for you.
+	output_removed: proc(o: ^Output),
+	// `<app> msg a b c` calls this with {"a", "b", "c"}; the result is
+	// printed by the client. Built in: "quit", "ping".
+	ipc:            proc(args: []string) -> string,
+	// Called once when the loop ends.
+	shutdown:       proc(),
+}
+
+// A file descriptor the loop polls for you.
+Watch :: struct {
+	fd:       linux.Fd,
+	events:   linux.Fd_Poll_Events,
+	callback: proc(w: ^Watch, revents: linux.Fd_Poll_Events),
+	user:     rawptr,
+	dead:     bool,
+}
+
+@(private)
+Shell :: struct {
+	cfg:          Config,
+	ctx:          runtime.Context,
+	running:      bool,
+
+	display:      ^wl.display,
+	registry:     ^wl.registry,
+	compositor:   ^wl.compositor,
+	shm:          ^wl.shm,
+	layer_shell:  ^wlr.layer_shell_v1,
+	wm_base:      ^xdg.wm_base,
+	viewporter:   ^wp.viewporter,
+	frac_mgr:     ^wpfs.fractional_scale_manager_v1,
+	cursor_mgr:   ^wpcs.cursor_shape_manager_v1,
+
+	seat:         Seat,
+	outputs:      [dynamic]^Output,
+	windows:      [dynamic]^Window,
+	watches:      [dynamic]^Watch,
+
+	canvas:       tvg.Canvas,
+	shaping:      bool, // fcft has HarfBuzz text-run shaping
+	default_font: ^Font_Spec,
+	cur_scale120: u32,  // scale of the window being laid out / drawn
+}
+
+@(private)
+S: Shell
+
+// ---------------------------------------------------------------------------
+// Public helpers
+// ---------------------------------------------------------------------------
+
+watch_fd :: proc(fd: linux.Fd, callback: proc(w: ^Watch, revents: linux.Fd_Poll_Events), user: rawptr = nil, events: linux.Fd_Poll_Events = {.IN}) -> ^Watch {
+	w := new(Watch)
+	w^ = {fd = fd, events = events, callback = callback, user = user}
+	append(&S.watches, w)
+	return w
+}
+
+// Stops polling. Does not close the fd.
+unwatch :: proc(w: ^Watch) {
+	if w != nil do w.dead = true
+}
+
+// Ask every window to draw again (e.g. when a service's data changed).
+redraw_all :: proc() {
+	for w in S.windows do w.dirty = true
+}
+
+quit :: proc() {
+	S.running = false
+}
+
+outputs :: proc() -> []^Output {
+	return S.outputs[:]
+}
+
+windows :: proc() -> []^Window {
+	return S.windows[:]
+}
+
+app_id :: proc() -> string {
+	return S.cfg.app_id
+}
+
+// ---------------------------------------------------------------------------
+// Registry
+// ---------------------------------------------------------------------------
+
+@(private)
+registry_global :: proc "c" (data: rawptr, reg: ^wl.registry, name: u32, iface: cstring, version: u32) {
+	context = S.ctx
+	switch iface {
+	case wl.compositor_interface.name:
+		S.compositor = cast(^wl.compositor)wl.registry_bind(reg, name, &wl.compositor_interface, min(version, 4))
+	case wl.shm_interface.name:
+		S.shm = cast(^wl.shm)wl.registry_bind(reg, name, &wl.shm_interface, 1)
+	case wl.seat_interface.name:
+		if S.seat.seat == nil {
+			// v5: every pointer/keyboard event up to v5 has a handler.
+			S.seat.seat = cast(^wl.seat)wl.registry_bind(reg, name, &wl.seat_interface, min(version, 5))
+			wl.seat_add_listener(S.seat.seat, &seat_listener, nil)
+		}
+	case wl.output_interface.name:
+		output_bind(reg, name, version)
+	case wlr.layer_shell_v1_interface.name:
+		S.layer_shell = cast(^wlr.layer_shell_v1)wl.registry_bind(reg, name, &wlr.layer_shell_v1_interface, min(version, 4))
+	case xdg.wm_base_interface.name:
+		S.wm_base = cast(^xdg.wm_base)wl.registry_bind(reg, name, &xdg.wm_base_interface, 1)
+		xdg.wm_base_add_listener(S.wm_base, &wm_base_listener, nil)
+	case wp.viewporter_interface.name:
+		S.viewporter = cast(^wp.viewporter)wl.registry_bind(reg, name, &wp.viewporter_interface, 1)
+	case wpfs.fractional_scale_manager_v1_interface.name:
+		S.frac_mgr = cast(^wpfs.fractional_scale_manager_v1)wl.registry_bind(reg, name, &wpfs.fractional_scale_manager_v1_interface, 1)
+	case wpcs.cursor_shape_manager_v1_interface.name:
+		S.cursor_mgr = cast(^wpcs.cursor_shape_manager_v1)wl.registry_bind(reg, name, &wpcs.cursor_shape_manager_v1_interface, 1)
+	}
+}
+
+@(private)
+registry_global_remove :: proc "c" (data: rawptr, reg: ^wl.registry, name: u32) {
+	context = S.ctx
+	output_global_removed(name)
+}
+
+@(private)
+registry_listener := wl.registry_listener {
+	global        = registry_global,
+	global_remove = registry_global_remove,
+}
+
+@(private)
+wm_base_ping :: proc "c" (data: rawptr, b: ^xdg.wm_base, serial: u32) {
+	xdg.wm_base_pong(b, serial)
+}
+
+@(private)
+wm_base_listener := xdg.wm_base_listener {
+	ping = wm_base_ping,
+}
+
+// ---------------------------------------------------------------------------
+// Run
+// ---------------------------------------------------------------------------
+
+// Runs the shell until quit() or the compositor goes away. Returns an exit
+// code. If the program was started as `<app> msg ...`, acts as the IPC client.
+run :: proc(cfg: Config) -> int {
+	S.cfg = cfg
+	S.ctx = context
+	if S.cfg.app_id == "" do S.cfg.app_id = "shell"
+	if S.cfg.font == "" do S.cfg.font = "sans-serif"
+	if S.cfg.font_size == 0 do S.cfg.font_size = 13
+	S.cur_scale120 = 120
+
+	if len(os.args) >= 2 && os.args[1] == "msg" {
+		return ipc_client(os.args[2:])
+	}
+
+	if !init() do return 1
+	if !ipc_listen() do return 1
+	if S.cfg.setup != nil do S.cfg.setup()
+
+	// Outputs' first `done` (and so output_added) arrives here.
+	wl.display_roundtrip(S.display)
+
+	S.running = true
+	loop()
+
+	if S.cfg.shutdown != nil do S.cfg.shutdown()
+	cleanup()
+	return 0
+}
+
+@(private)
+init :: proc() -> bool {
+	S.display = wl.display_connect(nil)
+	if S.display == nil {
+		fmt.eprintln("shell: cannot connect to the Wayland display")
+		return false
+	}
+	S.registry = wl.display_get_registry(S.display)
+	wl.registry_add_listener(S.registry, &registry_listener, nil)
+	wl.display_roundtrip(S.display)
+	if S.compositor == nil || S.shm == nil || S.layer_shell == nil {
+		fmt.eprintln("shell: the compositor lacks wl_compositor, wl_shm or zwlr_layer_shell_v1")
+		return false
+	}
+
+	// 0 threads: render synchronously on this thread.
+	if tvg.engine_init(0) != .SUCCESS {
+		fmt.eprintln("shell: thorvg engine_init failed")
+		return false
+	}
+	// DEFAULT, not SMART_RENDER: every draw must paint everything added,
+	// because fcft text is composited between ThorVG passes.
+	S.canvas = tvg.swcanvas_create(.DEFAULT)
+
+	if !fcft.init(.AUTO, false, .WARNING) {
+		fmt.eprintln("shell: fcft_init failed")
+		return false
+	}
+	S.shaping = i32(fcft.capabilities()) & i32(fcft.Capabilities.TEXT_RUN_SHAPING) != 0
+	S.default_font = cast(^Font_Spec)font_create(S.cfg.font, S.cfg.font_size)
+	return true
+}
+
+@(private)
+loop :: proc() {
+	wl_fd := linux.Fd(wl.display_get_fd(S.display))
+	fds: [dynamic]linux.Poll_Fd
+	defer delete(fds)
+
+	for S.running {
+		pending := false
+		for w in S.windows {
+			if w.dead || !w.configured do continue
+			if w.settle && !w.dirty {
+				w.settle = false
+				w.dirty = true
+			}
+			if !w.dirty do continue
+			w.dirty = false
+			if !window_draw(w) {
+				w.dirty = true // no free buffer; wl_buffer.release wakes us
+			} else if w.dirty || w.settle {
+				pending = true
+			}
+		}
+		reap()
+		free_all(context.temp_allocator)
+		if !S.running do break
+
+		for wl.display_prepare_read(S.display) != 0 {
+			wl.display_dispatch_pending(S.display)
+		}
+		wl.display_flush(S.display)
+
+		clear(&fds)
+		append(&fds, linux.Poll_Fd{fd = wl_fd, events = {.IN}})
+		n := len(S.watches)
+		for wt in S.watches[:n] {
+			append(&fds, linux.Poll_Fd{fd = wt.fd if !wt.dead else -1, events = wt.events})
+		}
+
+		_, perr := linux.poll(fds[:], 0 if pending else -1)
+		if perr != nil && perr != .EINTR {
+			wl.display_cancel_read(S.display)
+			break
+		}
+		if .IN in fds[0].revents {
+			if wl.display_read_events(S.display) < 0 do break
+		} else {
+			wl.display_cancel_read(S.display)
+		}
+		if wl.display_dispatch_pending(S.display) < 0 do break
+
+		for i in 0 ..< n {
+			wt := S.watches[i]
+			rev := fds[i + 1].revents
+			if wt.dead || rev == {} do continue
+			wt.callback(wt, rev)
+		}
+	}
+}
+
+// Free what callbacks closed during this iteration.
+@(private)
+reap :: proc() {
+	for i := len(S.windows) - 1; i >= 0; i -= 1 {
+		w := S.windows[i]
+		if !w.dead do continue
+		ordered_remove(&S.windows, i)
+		window_free(w)
+	}
+	for i := len(S.watches) - 1; i >= 0; i -= 1 {
+		w := S.watches[i]
+		if !w.dead do continue
+		unordered_remove(&S.watches, i)
+		free(w)
+	}
+	for i := len(S.outputs) - 1; i >= 0; i -= 1 {
+		o := S.outputs[i]
+		if !o.dead do continue
+		ordered_remove(&S.outputs, i)
+		output_free(o)
+	}
+}
+
+@(private)
+cleanup :: proc() {
+	for w in S.windows do window_close(w)
+	reap()
+	ipc_close()
+	fonts_destroy()
+	fcft.fini()
+	tvg.canvas_destroy(S.canvas)
+	tvg.engine_term()
+	seat_destroy()
+	wl.display_disconnect(S.display)
+}
+
+// microui's text callbacks run outside our own procs; keep a context handy.
+@(private)
+mu_ctx_init :: proc(ctx: ^mu.Context) {
+	mu.init(ctx)
+	ctx.text_width = mu_text_width
+	ctx.text_height = mu_text_height
+	ctx.style.font = mu.Font(S.default_font)
+}

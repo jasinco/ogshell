@@ -52,6 +52,18 @@ Text_Metrics :: struct {
 	advance: f32,
 }
 
+Stroke_Cap :: enum c.int {
+	BUTT   = 0,
+	ROUND  = 1,
+	SQUARE = 2,
+}
+
+Stroke_Join :: enum c.int {
+	MITER = 0,
+	ROUND = 1,
+	BEVEL = 2,
+}
+
 Glyph_Metrics :: struct {
 	advance: f32,
 	bearing: f32,
@@ -83,6 +95,14 @@ foreign lib {
 	shape_new :: proc() -> Paint ---
 	shape_append_rect :: proc(paint: Paint, x, y, w, h, rx, ry: f32, cw: bool) -> Result ---
 	shape_set_fill_color :: proc(paint: Paint, r, g, b, a: u8) -> Result ---
+	shape_move_to :: proc(paint: Paint, x, y: f32) -> Result ---
+	shape_line_to :: proc(paint: Paint, x, y: f32) -> Result ---
+	shape_close :: proc(paint: Paint) -> Result ---
+	shape_append_circle :: proc(paint: Paint, cx, cy, rx, ry: f32, cw: bool) -> Result ---
+	shape_set_stroke_width :: proc(paint: Paint, width: f32) -> Result ---
+	shape_set_stroke_color :: proc(paint: Paint, r, g, b, a: u8) -> Result ---
+	shape_set_stroke_cap :: proc(paint: Paint, cap: Stroke_Cap) -> Result ---
+	shape_set_stroke_join :: proc(paint: Paint, join: Stroke_Join) -> Result ---
 
 	scene_new :: proc() -> Paint ---
 	scene_add :: proc(scene: Paint, paint: Paint) -> Result ---

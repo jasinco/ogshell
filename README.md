@@ -1,12 +1,16 @@
 # ogbar
 
-A small Wayland status bar written in Odin, drawn entirely on the CPU:
+A small toolkit for writing Wayland desktop shells in Odin, in the spirit of [Quickshell](https://quickshell.org): you write your shell as code, and `shell/` handles Wayland, input, rendering and the event loop. `main.odin` is an example shell built with it: a bar on every screen, a calendar popup and a launcher.
 
-- **microui** (`vendor:microui`) runs the widgets: hover, click, and a list of draw commands.
-- **ThorVG** turns those commands into a vector scene (shapes, text, clip groups) and rasterizes it with its software engine straight into a shared-memory buffer (`wl_shm`).
-- **odin-wayland** plus generated protocol bindings handle the window: layer-shell to dock it, fractional-scale for sharp HiDPI, and cursor-shape for the mouse cursor.
+Everything is drawn on the CPU:
 
-No SDL, EGL or GPU. ThorVG is linked statically. It's C++, so the shared libraries are libwayland-client, libc and libstdc++.
+- **microui** (`vendor:microui`) runs the widgets: hover, click, keyboard, and a list of draw commands.
+- **ThorVG** draws the shapes (backgrounds, highlights, icons) as vector graphics with its software engine, straight into a shared-memory buffer (`wl_shm`).
+- **fcft** draws the text: fontconfig finds fonts and falls back per character (CJK, symbols, color emoji), HarfBuzz shapes, and FreeType rasterizes. **pixman** composites the glyphs onto the same buffer.
+- Shapes and text are drawn **layer by layer** (one layer per microui root container), so a panel's background correctly covers text underneath it.
+- **odin-wayland** plus generated protocol bindings: layer-shell for bars and overlays, xdg popups, fractional-scale for sharp HiDPI, cursor-shape for the mouse cursor. **xkbcommon** turns key codes into text.
+
+No SDL, EGL or GPU. ThorVG is linked statically (it's C++, so libstdc++ is linked too). fcft, pixman and xkbcommon come from the system.
 
 Branches:
 
@@ -15,23 +19,24 @@ Branches:
 | `main` | SDL3 |
 | `cpu-render` | stb_truetype, no UI library |
 | `blend2d-microui` | Blend2D + microui |
-| `thorvg-microui` | ThorVG + microui (this one) |
+| `thorvg-microui` | ThorVG shapes + fcft text + microui, as the `shell/` toolkit (this one) |
 
 After switching branches, run `git submodule update --init`, because each branch uses different submodules.
 
-Tested on niri. It should also work on other compositors that support `zwlr_layer_shell_v1`, such as Sway and Hyprland.
+Tested on niri. The toolkit should work on any compositor with `zwlr_layer_shell_v1` (Sway, Hyprland, …); the example config also uses niri's IPC for workspaces and windows, and falls back to a plain label without it.
 
 ## Dependencies
 
 - Odin (built with `dev-2026-12`)
-- libwayland-client
+- libwayland-client, libxkbcommon
 - meson, ninja and a C++ compiler, to build ThorVG
-- The font set in `FONT_PATH` in `main.odin` (default: Noto Sans Medium)
+- fcft (pulls in pixman, fontconfig, FreeType, HarfBuzz and utf8proc)
+- Fonts: the default font is the fontconfig pattern `FONT` in `main.odin` (default `Noto Sans:weight=medium`). Install fonts for the fallbacks you want, e.g. noto-fonts-cjk and noto-fonts-emoji.
 
 On Arch:
 
 ```sh
-sudo pacman -S wayland noto-fonts meson ninja gcc
+sudo pacman -S wayland libxkbcommon fcft noto-fonts noto-fonts-cjk noto-fonts-emoji meson ninja gcc
 ```
 
 Clone with submodules, or initialize them afterwards. `build.sh` does this for you.
@@ -49,28 +54,125 @@ git clone --recursive <repo>
 ./build.sh run      # build and run
 ```
 
-On first run, `build.sh` builds `build/thorvg/src/libthorvg-1.a` (~600 KB) from the `deps/thorvg` submodule, pinned to tag **v1.1.4**, with these settings:
+On first run, `build.sh` builds `build/thorvg/src/libthorvg-1.a` (~560 KB) from the `deps/thorvg` submodule, pinned to tag **v1.1.4**, with these settings:
 
 - `engines=cpu`: software rasterizer only.
-- `loaders=ttf`: only the font loader; no SVG, Lottie or images.
+- `loaders=` (none): ThorVG doesn't draw text here, so no font loader, and no SVG, Lottie or images.
 - `bindings=capi`: the C API that the Odin binding uses.
 - `threads=false`, `extra=`: no task scheduler, no OpenMP; rendering is synchronous.
+- `partial=false`: no partial rendering. With it, `canvas_draw(clear = false)` still clears the bounding box of every new shape, which punched transparent holes at rounded corners when drawing in several passes.
 - `default_library=static`, `static=true`
 
-After that, plain `odin build . -out:ogbar` works too. To rebuild ThorVG (after moving the submodule to another tag), run `rm -rf build/thorvg` and then `./build.sh`. To enable SVG icons later, add `svg` to `-Dloaders` and bind `tvg_picture_*`.
+After that, plain `odin build . -out:ogbar` works too. To rebuild ThorVG (after moving the submodule to another tag, or if your `build/thorvg` predates `partial=false`), run `rm -rf build/thorvg` and then `./build.sh`. To enable SVG icons later, add `svg` to `-Dloaders` and bind `tvg_picture_*`.
 
-Ctrl-C (SIGINT) kills it without cleanup, which is harmless because the compositor removes the surface when the connection closes.
+fcft has no `pkg-config` entry that works on its own here: its `.pc` file requires `tllist`, a header-only library that isn't installed. The binding links `-lfcft -lpixman-1` directly, so this doesn't matter.
 
-## Using it
+Ctrl-C (SIGINT) kills it without cleanup. The compositor removes the surfaces when the connection closes, and the next start replaces the stale IPC socket. `ogbar msg quit` exits cleanly.
 
-- **Click the clock** to toggle the date. Buttons highlight on hover, and the cursor changes to a hand over them.
+## The example shell
+
+- **Bar on every output.** Bars come and go with monitors.
+  - Left: niri workspaces of that output. Click to switch, scroll over them to move up or down.
+  - Then the focused window's title, if that window is on this output.
+  - Centre: the clock. **Click** opens a calendar popup (click outside to close; ‹ › change month, the title returns to today). **Right-click** toggles the date.
+  - Right: keyboard layout (if more than one), load, memory, battery.
+- **Launcher**: `ogbar msg launcher` opens a prompt over the focused output. Type a command; programs in `$PATH` starting with it are listed. ↑/↓ select, Tab completes, Enter runs (through niri's `spawn` with `/bin/sh -c`), Esc closes.
+- **IPC**: `ogbar msg <command>` talks to the running instance:
+
+  | Command | Does |
+  |---|---|
+  | `launcher` | toggle the launcher |
+  | `calendar` | toggle the calendar on the focused output's bar (no click needed) |
+  | `outputs` | list outputs |
+  | `ping`, `quit` | built in |
+
+  Bind them in niri's config:
+
+  ```kdl
+  binds {
+      Mod+D { spawn "/path/to/ogbar" "msg" "launcher"; }
+  }
+  ```
+
+## Writing a shell with `shell/`
+
+A shell is a `Config` of callbacks. Everything runs on one thread; draw procs are immediate-mode microui code that runs whenever the window redraws.
+
+```odin
+import "shell"
+import "shell/niri"
+
+main :: proc() {
+    os.exit(shell.run({
+        app_id       = "myshell",                 // layer namespace, IPC socket name
+        font         = "Noto Sans", font_size = 13,
+        setup        = proc() {
+            niri.start()
+            shell.timer_start(time.Second, proc(t: ^shell.Timer) {shell.redraw_all()}, align = true)
+        },
+        output_added = proc(o: ^shell.Output) {
+            shell.window_open({
+                output = o, layer = .Top, anchor = {.Top, .Left, .Right},
+                height = 28, exclusive_zone = 28, background = {30, 30, 46, 230},
+                draw = proc(w: ^shell.Window, ctx: ^mu.Context) {
+                    r := shell.row(ctx, {0, 0, w.size.x, w.size.y})
+                    for ws in niri.workspaces_on(w.output.name) {
+                        if .LEFT in shell.row_button(&r, .Left, fmt.tprint(ws.idx), FG, id = fmt.tprint(ws.id), active = ws.is_active) {
+                            niri.focus_workspace(ws.id)
+                        }
+                    }
+                    shell.row_label(&r, .Right, clock(), FG)
+                },
+            })
+        },
+        ipc = proc(args: []string) -> string { ... }, // `myshell msg a b` -> {"a", "b"}
+    }))
+}
+```
+
+### API
+
+| Area | What you get |
+|---|---|
+| **Lifecycle** (`shell.odin`) | `run(Config)`, `quit()`, `redraw_all()`, `outputs()`, `windows()`, `watch_fd(fd, cb)` / `unwatch` for any fd you want polled |
+| **Outputs** (`output.odin`) | `Output{name, description, x, y, width, height, scale, user}`, announced through `output_added` / `output_removed`; `output_by_name` |
+| **Windows** (`window.odin`) | `window_open(Window_Desc)` for layer-shell surfaces: `layer`, `anchor`, `width`/`height` (0 = stretch along an axis anchored on both sides), `exclusive_zone`, `margin`, `keyboard` (`None`, `Exclusive`, `On_Demand`), `background`, `corner_radius`, `widget_radius`, and callbacks `draw`, `key`, `closed`, plus `user`. Change fields, then `window_update(w)`. `window_close`, `window_redraw`. |
+| **Popups** | `popup_open(parent, anchor_rect, desc, placement = .Below, grab = true)`: an xdg popup placed by the compositor (it slides or flips to stay on screen). With `grab`, a click outside closes it. Opening one from a click handler gives the grab its input serial. |
+| **Input** (`input.odin`) | Pointer, buttons and scroll go to microui (`ctx.scroll_delta`). Keyboard via xkbcommon: text and editing keys go to microui (so `mu.textbox` works), with key repeat. A window's `key` hook sees each `Key_Event{sym, text, pressed, repeat, ctrl, shift, alt, logo}` first and can consume it. The cursor turns into a hand over anything hovered. |
+| **Text** (`text.odin`) | `font_create(pattern, size)` returns a `mu.Font` to pass to widgets or set as `ctx.style.font`. Fonts are created per output scale on demand. `text_width`, `text_height` in logical px. |
+| **Widgets** (`widgets.odin`) | `label`, `button` (returns which mouse buttons clicked it; a stable `id` keeps it the same widget while its text changes), `hovered`, `center`, and `row` / `row_label` / `row_button` / `row_slot` / `row_remaining` for bars that fill from both ends. All of microui's own widgets work too. |
+| **Sources** (`sources.odin`) | `timer_start(interval, cb, align, repeat)` / `timer_stop`; `process_run(argv, on_line, on_exit)` streams stdout lines (pidfd-reaped, no zombies); `exec(argv...)`, `exec_shell(cmdline)`, `process_kill`; `read_file` for `/proc` and `/sys`; `unix_connect`, `write_all`, `Line_Reader` for socket protocols. |
+| **IPC** (`ipc.odin`) | `$XDG_RUNTIME_DIR/<app_id>.sock`. One request per connection: arguments joined by tabs, then a newline; the reply is the handler's return value. A second instance refuses to start while one is running. |
+| **niri** (`shell/niri`) | `start(changed)` subscribes to niri's event stream. `state` holds `workspaces`, `windows`, `focused_window`, `keyboard_layouts` and `overview_open`, all kept current. Queries: `workspaces_on(output)`, `workspace(id)`, `window(id)`, `focused_window()`, `window_output(w)`, `keyboard_layout()`. Actions: `action(json)`, `focus_workspace`, `focus_workspace_up`/`down`, `focus_window`, `toggle_overview`, `spawn`. |
+
+Rules of thumb:
+
+- **Redraws are explicit.** Windows redraw on input, configure, scale changes and `redraw_all()` / `window_redraw()`. Call one of those from a timer or service callback when what you show changed; `niri.start()` does it for you by default.
+- **Closing is safe anywhere.** `window_close`, `timer_stop` and `unwatch` may be called from any callback, including the window's own `draw` or `key`. A closed window's `closed` callback runs right away; its memory is freed at the end of the loop iteration.
+- **`draw` runs inside a full-window microui container** with no frame or padding. Use absolute rects (`shell.row`, `shell.center`) or microui's own `layout_row`.
+- **Coordinates are logical pixels.** The toolkit renders at the output's real scale.
+- Per-window state goes in `Window_Desc.user`; per-output state in `Output.user`.
 
 ## Layout
 
 ```
-main.odin                                  the bar
+main.odin                                  the example shell (the "config")
+shell/                                     the toolkit (package shell)
+  shell.odin                               Config, run, event loop, registry, fd watches
+  output.odin                              wl_output tracking
+  window.odin                              layer-shell windows, xdg popups, shm buffers, frames
+  input.odin                               seat, pointer, keyboard (xkb), key repeat, cursor
+  render.odin                              microui commands -> layers -> ThorVG + fcft
+  text.odin                                fonts per scale, measuring
+  widgets.odin                             label, button, row layout
+  sources.odin                             timers, processes, files, unix sockets
+  ipc.odin                                 the `<app> msg` socket
+shell/niri/niri.odin                       niri IPC service (package niri)
 build.sh                                   builds ThorVG (once), then ogbar
 bindings/thorvg/thorvg.odin                HAND-WRITTEN minimal ThorVG C bindings
+bindings/fcft/fcft.odin                    HAND-WRITTEN fcft 3.x bindings
+bindings/pixman/pixman.odin                HAND-WRITTEN minimal pixman bindings
+bindings/xkbcommon/xkbcommon.odin          HAND-WRITTEN minimal xkbcommon bindings
 deps/odin-wayland/                         submodule: yasinkaraaslan/odin-wayland
 deps/thorvg/                               submodule: thorvg/thorvg (tag v1.1.4)
 build/thorvg/                              ThorVG build output (gitignored)
@@ -82,13 +184,13 @@ protocols/cursor-shape-v1.xml              protocol XML from wayland-protocols (
 protocols/wpcs/cursor_shape.odin           GENERATED bindings (package wpcs)
 ```
 
-`wp_viewporter` comes ready-made from `deps/odin-wayland/wp`.
+`wp_viewporter` and `xdg_wm_base` come ready-made from `deps/odin-wayland/wp` and `deps/odin-wayland/xdg`.
 
 ## ThorVG bindings
 
-`bindings/thorvg/thorvg.odin` is written by hand from `deps/thorvg/src/bindings/capi/thorvg_capi.h` and covers only what ogbar uses. It uses `link_prefix = "tvg_"`, so `tvg_shape_new` becomes `tvg.shape_new`.
+`bindings/thorvg/thorvg.odin` is written by hand from `deps/thorvg/src/bindings/capi/thorvg_capi.h` and covers only what the toolkit uses. It uses `link_prefix = "tvg_"`, so `tvg_shape_new` becomes `tvg.shape_new`.
 
-The ThorVG C API is mostly opaque handles (`Tvg_Canvas`, `Tvg_Paint`), so there are few struct layouts to get wrong. The only structs are `Text_Metrics` (4 floats), `Glyph_Metrics` (2 floats + 2 points) and `Point`. Enums are C `int`.
+The ThorVG C API is mostly opaque handles (`Tvg_Canvas`, `Tvg_Paint`), so there are few struct layouts to get wrong. Enums are C `int`. The binding still declares ThorVG's text functions, but nothing uses them, and the build has no font loader for them.
 
 To add a function, copy its signature from the header into the `foreign lib` block without the `tvg_` prefix.
 
@@ -96,15 +198,47 @@ To add a function, copy its signature from the header into the `foreign lib` blo
 
 These were checked against v1.1.4 with a small C test program:
 
-- **Font name.** `tvg_font_load(path)` registers the font under its **file name without extension** (`NotoSans-Medium`). Pass that name to `tvg_text_set_font`.
-- **Font size is in points.** Pixels = points × 96/72. Use `tvg.px_to_pt`.
-- **Text origin is the top of the line box,** at the ascent, not the baseline. That's the same as microui's `Command_Text.pos`, so text can be translated there directly.
-- **Measuring.** `tvg_text_get_glyph_metrics` walks a UTF-8 string one character at a time and returns each `advance`. It works without a canvas, and summing the advances gives the width. `tvg_paint_get_aabb` only gives correct values after `tvg_canvas_update`.
-- **`tvg_text_get_text_metrics`** gives ascent (positive) and descent (**negative**), so line height = `ascent - descent`.
-- **Ownership.** Paints added to a scene or canvas are owned by it. `tvg_canvas_remove(canvas, NULL)` removes and frees everything. A paint you never add, like the `measurer`, must be freed with `tvg_paint_rel`.
+- **Ownership.** Paints added to a scene or canvas are owned by it. `tvg_canvas_remove(canvas, NULL)` removes and frees everything.
 - **Colorspace.** `TVG_COLORSPACE_ARGB8888` is premultiplied, byte-identical to `wl_shm` `ARGB8888`. The software canvas renders straight into the mmapped shm buffer.
-- **Clipping.** `tvg_paint_set_clip(scene, shape)` (since 1.0) clips a whole scene to a shape. Before 1.0 this was `set_composite(CLIP_PATH)`.
+- **Multiple passes on one buffer.** `canvas_draw(clear = false)` paints over what's already in the buffer, **only when ThorVG is built with `partial=false`**. With partial rendering compiled in (the default), it clears each new shape's bounding box first: a rounded rect drawn in a second pass leaves fully transparent corners. Each layer is its own ThorVG pass, and only the first one clears.
+- **Use `TVG_ENGINE_OPTION_DEFAULT`,** not `SMART_RENDER`. Smart (partial) rendering only redraws regions ThorVG thinks changed, which would leave stale pixels once fcft text is drawn between passes.
+- **Clipping.** `tvg_paint_set_clip(scene, shape)` (since 1.0) clips a whole scene to a shape; before 1.0 this was `set_composite(CLIP_PATH)`. The toolkit doesn't use it: microui already intersects every rect with its clip rect, and pixman clips the text.
 - **The API changed a lot between 0.15 and 1.0.** Many older examples on the web use the 0.x C API and won't match this binding.
+
+### Why ThorVG doesn't draw the text
+
+ThorVG v1.1.4 can render text, but tests showed it can't do fallback:
+
+| Test | Result |
+|---|---|
+| Missing glyph (`中` in Noto Sans) | Returns success and draws a tofu box; the API can't tell you a glyph is missing |
+| Noto Sans CJK `.ttc` | Fails to load; no font-collection support |
+| A single font extracted from the `.ttc` | Loads only with the separate `otf` loader (CFF outlines) |
+| Noto Color Emoji | Fails to load; bitmap glyphs aren't supported |
+
+## fcft and pixman bindings
+
+Both are hand-written from `/usr/include/fcft/fcft.h` and `/usr/include/pixman-1/pixman.h`. `fcft_font`, `fcft_glyph`, `fcft_text_run` and `pixman_region32_t` were checked against C with `sizeof`/`offsetof`:
+
+| Type | Size | Offsets checked |
+|---|---|---|
+| `fcft.Font` | 56 | `subpixel` @48 |
+| `fcft.Glyph` | 56 | `pix` @16, `advance` @40, `is_color_glyph` @48 |
+| `fcft.Text_Run` | 24 | |
+| `px.Region32` | 24 | |
+| `px.Color` | 8 | |
+
+How the toolkit uses fcft:
+
+- **Font.** `fcft_from_name(["Noto Sans:weight=medium"], "pixelsize=…")`. The first name is the primary font; fontconfig adds fallbacks for any character it lacks. More names can be listed as explicit fallbacks.
+- **Pixel size.** fcft renders at device-pixel size, so each `font_create` font gets one fcft font per output scale, created on first use (`font_get`).
+- **Measuring for microui.** `text_width` = sum of `advance.x` divided by the scale. `text_height` = `(ascent + descent) / scale`.
+- **Shaping.** `fcft_rasterize_text_run_utf32` is used when `fcft_capabilities()` reports `TEXT_RUN_SHAPING` (HarfBuzz build), otherwise `fcft_rasterize_char_utf32` per character. Runs must be freed with `fcft_text_run_destroy`. Glyphs are cached by fcft and must **not** be freed.
+- **Drawing a glyph.** Its top-left is at `(pen + glyph.x, baseline − glyph.y)`, where baseline = line top + `font.ascent`.
+  - Normal glyphs are coverage masks: `pixman_image_composite32(OVER, solid_color, glyph.pix, dst, …)`.
+  - Color emoji (`is_color_glyph`) are full images: `composite32(OVER, glyph.pix, NULL, dst, …)`.
+- **Antialiasing.** `FCFT_SUBPIXEL_NONE` (grayscale). Subpixel (LCD) antialiasing assumes an opaque background and looks wrong on a translucent bar.
+- **pixman colors** are 16 bits per channel and premultiplied; `px.color_from_rgba8` converts.
 
 ## Regenerating the protocol bindings
 
@@ -159,43 +293,32 @@ cd ../.. && odin check protocols/wpcs -no-entry-point
 
 ## How it works
 
-1. **Globals.** Bind:
-   - `wl_compositor`, `wl_shm`, `wl_seat` (v5) and `zwlr_layer_shell_v1`
-   - if available: `wp_viewporter`, `wp_fractional_scale_manager_v1` and `wp_cursor_shape_manager_v1`
-2. **Surface and role.** Create a `wl_surface`, then:
-   - Give it a viewport and a fractional-scale object.
-   - Call `get_layer_surface` and set the anchor (top, left, right), size `0 × 28` and exclusive zone 28.
-   - Commit it empty and call `wl_display_roundtrip` until niri sends `configure`.
+1. **Globals.** `wl_compositor`, `wl_shm`, `wl_seat` (v5), every `wl_output` (v4) and `zwlr_layer_shell_v1`; if available `xdg_wm_base` (popups), `wp_viewporter`, `wp_fractional_scale_manager_v1` and `wp_cursor_shape_manager_v1`. Outputs are announced on their first `done`; `global_remove` closes their windows.
+2. **Windows.** Each one has a `wl_surface` with a viewport and a fractional-scale object, plus a role:
+   - **Layer surface**: `get_layer_surface`, anchor/size/margins/exclusive zone/keyboard mode, an empty commit, then draw on the first `configure`.
+   - **Popup**: an `xdg_surface` + `xdg_popup` from an `xdg_positioner` (anchor rect, size, slide/flip constraints), attached to a layer-surface parent with `zwlr_layer_surface_v1.get_popup` or to a popup parent directly; optional `grab` with the last button/key serial. `popup_done` closes it.
+   - Each window has its own microui context, two buffers and an input queue.
 3. **Scale.** `preferred_scale` arrives as scale × 120 (180 = 1.5×).
-   - The buffer is `round(logical × scale)` pixels.
-   - `viewport.set_destination(logical w, h)` maps it back to logical size.
-   - The root ThorVG scene gets `tvg_paint_scale(scale)`, so microui and all drawing code stay in **logical** pixels while vector shapes and text are rasterized at native resolution.
-   - Don't use `wl_surface.set_buffer_scale` together with the viewport.
-4. **Buffers.** Two `wl_shm` buffers, each a `memfd_create` + `mmap` region.
-   - A buffer is `busy` from commit until niri sends `wl_buffer.release`.
-   - Draw only into a free one. If both are busy, the loop blocks until a release arrives.
+   - The buffer is `round(logical × scale)` pixels; `viewport.set_destination(logical w, h)` maps it back.
+   - Each ThorVG layer scene gets `tvg_paint_scale(scale)`, so microui and the shape code stay in **logical** pixels while shapes are rasterized at native resolution.
+   - fcft works in device pixels: text positions are multiplied by the scale, and fonts are created at the scaled pixel size.
+   - Without fractional-scale, an integer output scale uses `wl_surface.set_buffer_scale` instead. Never both.
+4. **Buffers.** Two `wl_shm` buffers per window, each a `memfd_create` + `mmap` region. A buffer is `busy` from commit until `wl_buffer.release`. If both are busy the window stays dirty and the loop blocks until a release arrives.
 5. **Input.**
-   - `wl_pointer` events are queued and marked dirty on `wl_pointer.frame`.
-   - Each frame feeds them to `mu.input_mouse_*`.
-   - The cursor is set through `wp_cursor_shape_device_v1`: `default`, or `pointer` while `ui.hover_id != 0`.
-   - The listener must fill **every** pointer event field. libwayland crashes on a nil handler if the compositor sends that event.
-6. **UI frame** (`ui_frame`). microui runs in logical pixels.
-   - One window with `NO_FRAME | NO_TITLE | …` covers the bar.
-   - Widgets are placed with `layout_set_next(rect, relative = false)`, because microui's row layout can't center.
-   - Per-widget text colors work by swapping `style.colors[.TEXT]` around the call.
-   - ThorVG provides microui's `text_width` (sum of `tvg_text_get_glyph_metrics` advances) and `text_height` (`ascent - descent`).
-7. **Render** (`render`). ThorVG keeps a scene graph (retained mode), and ogbar rebuilds it from microui's command list every frame. Each frame:
-   - Remove all paints from the last frame and point the software canvas at the free shm buffer.
-   - Create a root scene scaled to the output, with a background rect and the accent line.
-   - Walk microui's command list:
-     - `Clip` → a new sub-scene clipped to that rect (`tvg_paint_set_clip`); the following commands go into it.
-     - `Rect` → round-rect shape (button background)
-     - `Text` → text paint translated to `pos`
-   - Call `canvas_update`, then `canvas_draw(clear = true)` (buffers are reused), then `canvas_sync`.
-   - Rebuilding a dozen paints once a second is negligible. A busier UI could keep the paints and only update the ones that changed.
-8. **Event loop.** `poll()` waits on the Wayland connection and a `timerfd` that fires on each wall-clock second, using the standard read sequence: `prepare_read` → `flush` → `poll` → `read_events`/`cancel_read` → `dispatch_pending`.
-   - A redraw happens on a timer tick, a configure, a scale change, or input.
-   - microui works out hover from the *previous* frame, so after input it draws one extra frame (`settle`).
+   - Pointer events go to the window under the pointer; keyboard events to the window with keyboard focus. Both are queued per window and fed to microui at the start of its next frame.
+   - Keys: the keymap fd is mmapped into xkbcommon; `key + 8` gives a keysym and UTF-8. The window's `key` hook runs first; otherwise editing keys map to `mu.Key` and printable text goes to `mu.input_text`. Repeat uses a `timerfd` armed with the compositor's delay and rate.
+   - The cursor is set through `wp_cursor_shape_device_v1`: `default`, or `pointer` while `hover_id != 0`.
+   - Listeners must fill **every** event field. libwayland crashes on a nil handler if the compositor sends that event.
+6. **UI frame.** microui runs in logical pixels: the toolkit opens one `NO_FRAME | NO_TITLE | …` root container covering the window and calls `draw` inside it. fcft provides microui's `text_width` and `text_height`.
+7. **Render** (`render.odin`): layers, then shapes, then text.
+   - **Layers.** microui links its root containers in z order with `Jump` commands. Its own iterator follows jumps silently, so the toolkit walks the command list itself, and every `Jump` ends one layer.
+   - **Collecting a layer:** `Rect` → a round-rect shape (`widget_radius`, clamped to half the rect) in the layer's ThorVG scene; `Icon` → a stroked or filled path (close, check, ▸, ▾, resize); `Clip` → stored with the following text items; `Text` → queued (string, font, position, color, clip).
+   - **Flushing a layer:** ThorVG `canvas_update` → `canvas_draw(clear = first layer only)` → `canvas_sync` → `canvas_remove(NULL)`; then, for each text item, set the pixman clip region (device pixels) and composite its glyphs.
+   - The window background is in the first layer, so the first ThorVG pass clears the buffer.
+   - **Result:** within a layer, text is above shapes (microui draws a widget's background before its text). Across layers, a higher container's shapes cover lower containers' text.
+8. **Event loop.** One `poll()` over the Wayland connection and every watched fd (timers, process pipes and pidfds, IPC sockets, niri's socket), with the standard read sequence: `prepare_read` → `flush` → `poll` → `read_events`/`cancel_read` → `dispatch_pending`, then the callbacks of ready fds.
+   - Before polling, every dirty window draws. microui works out hover from the *previous* frame, so after input a window draws once more (`settle`).
+   - Closed windows, watches and outputs are freed at the end of the iteration.
    - When idle, the process uses no CPU.
 
 ## Memory
@@ -207,13 +330,20 @@ Measured on niri at 1.5×; flat over time, no GPU memory:
 | SDL3 (`main`) | ~107 MB | ~37 MB, plus ~25 MB GPU |
 | stb_truetype (`cpu-render`) | ~4.7 MB | ~2 MB |
 | Blend2D + microui (`blend2d-microui`) | ~8.5 MB | ~5.9 MB |
-| ThorVG + microui (this branch) | ~7–9 MB | ~2.3–4.4 MB |
+| ThorVG + microui, ThorVG text (`e0e64f7`) | ~7–9 MB | ~2.3–4.4 MB |
+| ThorVG + fcft + microui, single bar (`thorvg-microui`, before `shell/`) | ~16 MB | ~5 MB |
+| Example shell on `shell/` (bar, calendar, launcher, niri) | ~24 MB | ~12 MB |
+
+The example shell was measured after the launcher and the calendar had been opened, and stayed flat over 60 calendar open/close cycles. Compared with the single bar, it loads a second (bold) font, the fallback font for a symbol in the window title, the niri state and the list of programs in `$PATH`; I haven't measured how much each one costs.
+
+With fcft, total resident memory is mostly fontconfig's memory-mapped font cache, which other programs share, so ogbar's own share (PSS) stays around 5 MB. Fallback fonts are only loaded when a character needs them, so showing CJK text or emoji raises memory by the size of those fonts.
 
 ## Known limitations / TODO
 
-- No per-glyph font fallback. Characters missing from `FONT_PATH` (CJK, emoji) don't render. Fallback would mean loading several fonts and splitting text by which font has each glyph, or switching the text layer to fcft.
-- No kerning or shaping queries in the ThorVG API. Widths are summed glyph advances, which match ThorVG's own simple layout.
-- No keyboard input. The bar uses `keyboard_interactivity = none`, so microui only gets the mouse.
-- No scroll input.
-- There is one bar, on whichever output niri picks. For one bar per monitor, bind each `wl_output` and create one layer surface per output.
-- Modules: clock, load (`/proc/loadavg`), memory (`/proc/meminfo`), battery (`BAT0`). Workspaces via niri IPC (`$NIRI_SOCKET`) would be next. They map naturally onto microui buttons.
+- Text color alpha is applied to normal glyphs but not to color emoji.
+- Layers are only as fine as microui's root containers. Two overlapping widgets inside the *same* container would still draw text above both shapes; microui never does that by itself.
+- Rects partly cut by a clip rect lose the rounding on the cut side (microui clips them to plain rects before the toolkit sees them).
+- Only the first `wl_seat` is used. No touch or tablet input, no input method (`zwp_text_input_v3`), no clipboard for microui's textbox (Ctrl+C/V stay inside the textbox).
+- Output changes after the first `done` (mode, scale) update the `Output` struct but don't call `output_added` again; windows follow scale changes through fractional-scale.
+- No services yet beyond niri: system tray (StatusNotifierItem), notifications, PipeWire/PulseAudio volume, MPRIS and network would each be a package like `shell/niri`, most of them over D-Bus, for which there is no binding yet.
+- No image loading (icons, wallpapers): ThorVG is built without loaders. Adding `png`/`svg` to `-Dloaders` and binding `tvg_picture_*` would enable it.

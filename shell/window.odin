@@ -1,0 +1,444 @@
+package shell
+
+import "core:math"
+import "core:strings"
+import "core:sys/linux"
+
+import mu "vendor:microui"
+
+import wl "../deps/odin-wayland"
+import wp "../deps/odin-wayland/wp"
+import xdg "../deps/odin-wayland/xdg"
+import wlr "../protocols/wlr"
+import wpfs "../protocols/wpfs"
+
+Layer :: enum {Background, Bottom, Top, Overlay}
+Edge :: enum {Top, Bottom, Left, Right}
+Edges :: bit_set[Edge]
+Keyboard_Mode :: enum {
+	None,      // never takes keyboard focus (bars)
+	Exclusive, // takes it while mapped (launchers, lock screens)
+	On_Demand, // gets it when clicked, like a normal window
+}
+
+// Where a popup goes relative to its anchor rect.
+Placement :: enum {Below, Above, Right, Left}
+
+// What a window looks like and does. Layer-shell fields are ignored for popups.
+Window_Desc :: struct {
+	// layer-shell
+	namespace:      string,  // default: the app_id
+	output:         ^Output, // nil: the compositor picks one
+	layer:          Layer,
+	anchor:         Edges,
+	exclusive_zone: i32,     // >0 reserve space; 0 respect others'; -1 cover everything
+	margin:         [Edge]i32,
+	keyboard:       Keyboard_Mode,
+
+	// size in logical px; 0 along an axis anchored on both sides = stretch
+	width, height:  i32,
+
+	// look
+	background:     mu.Color,
+	corner_radius:  f32, // background's
+	widget_radius:  f32, // microui's rects (buttons, ...)
+
+	// behaviour. draw runs inside a microui root container covering the window.
+	draw:           proc(w: ^Window, ctx: ^mu.Context),
+	// Raw key hook, before microui sees the key. Return true to consume it.
+	key:            proc(w: ^Window, ev: Key_Event) -> bool,
+	// Called once when the window goes away, for any reason.
+	closed:         proc(w: ^Window),
+	user:           rawptr,
+}
+
+Window :: struct {
+	using desc:    Window_Desc,
+	size:          [2]i32, // current logical size, from configure
+	scale:         f32,    // current output scale
+	ui:            ^mu.Context,
+	parent:        ^Window,
+	popups:        [dynamic]^Window,
+
+	kind:          enum {Layer, Popup},
+	surface:       ^wl.surface,
+	layer_surface: ^wlr.layer_surface_v1,
+	xdg_surface:   ^xdg.surface,
+	popup:         ^xdg.popup,
+	viewport:      ^wp.viewport,
+	frac:          ^wpfs.fractional_scale_v1,
+	scale120:      u32,
+	buffers:       [2]Buffer,
+	events:        [dynamic]Input_Event,
+
+	configured:    bool,
+	dirty:         bool,
+	settle:        bool, // one more frame after input: microui hover lags a frame
+	dead:          bool,
+}
+
+// ---------------------------------------------------------------------------
+// Public API
+// ---------------------------------------------------------------------------
+
+// Opens a layer-shell window (bar, panel, overlay, wallpaper, ...).
+window_open :: proc(desc: Window_Desc) -> ^Window {
+	w := window_new(desc)
+	w.kind = .Layer
+
+	ns := strings.clone_to_cstring(desc.namespace if desc.namespace != "" else S.cfg.app_id, context.temp_allocator)
+	out: ^wl.output = desc.output.wl if desc.output != nil else nil
+	w.layer_surface = wlr.layer_shell_v1_get_layer_surface(S.layer_shell, w.surface, out, layer_to_wlr(desc.layer), ns)
+	wlr.layer_surface_v1_add_listener(w.layer_surface, &layer_listener, w)
+	layer_apply(w)
+	wl.surface_commit(w.surface)
+	return w
+}
+
+// Re-applies layer, anchor, size, margins, exclusive zone and keyboard mode
+// after you changed them on the window.
+window_update :: proc(w: ^Window) {
+	if w.dead do return
+	switch w.kind {
+	case .Layer:
+		if wl.proxy_get_version(cast(^wl.proxy)w.layer_surface) >= 2 {
+			wlr.layer_surface_v1_set_layer(w.layer_surface, layer_to_wlr(w.layer))
+		}
+		layer_apply(w)
+		wl.surface_commit(w.surface)
+	case .Popup:
+	}
+	w.dirty = true
+}
+
+// Opens an xdg popup next to `anchor` (a rect in the parent's logical
+// coordinates). With grab, the compositor closes it on a click outside;
+// call it from a click handler so there is a recent input serial.
+popup_open :: proc(parent: ^Window, anchor: mu.Rect, desc: Window_Desc, placement := Placement.Below, grab := true) -> ^Window {
+	if S.wm_base == nil || parent == nil || parent.dead do return nil
+	w := window_new(desc)
+	w.kind = .Popup
+	w.parent = parent
+	w.output = parent.output
+	append(&parent.popups, w)
+
+	w.xdg_surface = xdg.wm_base_get_xdg_surface(S.wm_base, w.surface)
+	xdg.surface_add_listener(w.xdg_surface, &xdg_surface_listener, w)
+
+	pos := xdg.wm_base_create_positioner(S.wm_base)
+	xdg.positioner_set_size(pos, max(desc.width, 1), max(desc.height, 1))
+	xdg.positioner_set_anchor_rect(pos, anchor.x, anchor.y, max(anchor.w, 1), max(anchor.h, 1))
+	switch placement {
+	case .Below:
+		xdg.positioner_set_anchor(pos, .bottom)
+		xdg.positioner_set_gravity(pos, .bottom)
+	case .Above:
+		xdg.positioner_set_anchor(pos, .top)
+		xdg.positioner_set_gravity(pos, .top)
+	case .Right:
+		xdg.positioner_set_anchor(pos, .right)
+		xdg.positioner_set_gravity(pos, .right)
+	case .Left:
+		xdg.positioner_set_anchor(pos, .left)
+		xdg.positioner_set_gravity(pos, .left)
+	}
+	adj := i32(xdg.positioner_constraint_adjustment.slide_x) | i32(xdg.positioner_constraint_adjustment.slide_y) | i32(xdg.positioner_constraint_adjustment.flip_x) | i32(xdg.positioner_constraint_adjustment.flip_y)
+	xdg.positioner_set_constraint_adjustment(pos, xdg.positioner_constraint_adjustment(adj))
+
+	if parent.kind == .Popup {
+		w.popup = xdg.surface_get_popup(w.xdg_surface, parent.xdg_surface, pos)
+	} else {
+		w.popup = xdg.surface_get_popup(w.xdg_surface, nil, pos)
+		wlr.layer_surface_v1_get_popup(parent.layer_surface, w.popup)
+	}
+	xdg.positioner_destroy(pos)
+	xdg.popup_add_listener(w.popup, &popup_listener, w)
+	if grab && S.seat.seat != nil && S.seat.last_serial != 0 {
+		xdg.popup_grab(w.popup, S.seat.seat, S.seat.last_serial)
+	}
+	wl.surface_commit(w.surface)
+	return w
+}
+
+// Closes a window (and its popups). Its `closed` callback runs now;
+// the memory is freed at the end of the loop iteration.
+window_close :: proc(w: ^Window) {
+	if w == nil || w.dead do return
+	w.dead = true
+	for p in w.popups do window_close(p)
+	if w.parent != nil {
+		for p, i in w.parent.popups do if p == w {
+			ordered_remove(&w.parent.popups, i)
+			break
+		}
+	}
+	seat_forget(w)
+	if w.closed != nil do w.closed(w)
+
+	if w.popup != nil do xdg.popup_destroy(w.popup)
+	if w.xdg_surface != nil do xdg.surface_destroy(w.xdg_surface)
+	if w.layer_surface != nil do wlr.layer_surface_v1_destroy(w.layer_surface)
+	if w.viewport != nil do wp.viewport_destroy(w.viewport)
+	if w.frac != nil do wpfs.fractional_scale_v1_destroy(w.frac)
+	wl.surface_destroy(w.surface)
+	w.popup, w.xdg_surface, w.layer_surface, w.viewport, w.frac, w.surface = nil, nil, nil, nil, nil, nil
+	for &b in w.buffers do buffer_destroy(&b)
+}
+
+window_redraw :: proc(w: ^Window) {
+	if w != nil do w.dirty = true
+}
+
+// ---------------------------------------------------------------------------
+// Internals
+// ---------------------------------------------------------------------------
+
+@(private)
+window_new :: proc(desc: Window_Desc) -> ^Window {
+	w := new(Window)
+	w.desc = desc
+	w.ui = new(mu.Context)
+	mu_ctx_init(w.ui)
+	w.surface = wl.compositor_create_surface(S.compositor)
+
+	w.scale120 = 120
+	if desc.output != nil do w.scale120 = u32(max(desc.output.scale, 1)) * 120
+	w.scale = f32(w.scale120) / 120
+	if S.viewporter != nil && S.frac_mgr != nil {
+		w.viewport = wp.viewporter_get_viewport(S.viewporter, w.surface)
+		w.frac = wpfs.fractional_scale_manager_v1_get_fractional_scale(S.frac_mgr, w.surface)
+		wpfs.fractional_scale_v1_add_listener(w.frac, &frac_listener, w)
+	}
+	append(&S.windows, w)
+	return w
+}
+
+@(private)
+window_free :: proc(w: ^Window) {
+	delete(w.popups)
+	delete(w.events)
+	free(w.ui)
+	free(w)
+}
+
+@(private)
+layer_to_wlr :: proc(l: Layer) -> wlr.layer_shell_v1_layer {
+	switch l {
+	case .Background: return .background
+	case .Bottom:     return .bottom
+	case .Top:        return .top
+	case .Overlay:    return .overlay
+	}
+	return .top
+}
+
+@(private)
+layer_apply :: proc(w: ^Window) {
+	ls := w.layer_surface
+	a: i32
+	if .Top in w.anchor    do a |= i32(wlr.layer_surface_v1_anchor.top)
+	if .Bottom in w.anchor do a |= i32(wlr.layer_surface_v1_anchor.bottom)
+	if .Left in w.anchor   do a |= i32(wlr.layer_surface_v1_anchor.left)
+	if .Right in w.anchor  do a |= i32(wlr.layer_surface_v1_anchor.right)
+	wlr.layer_surface_v1_set_anchor(ls, wlr.layer_surface_v1_anchor(a))
+	wlr.layer_surface_v1_set_size(ls, u32(max(w.width, 0)), u32(max(w.height, 0)))
+	wlr.layer_surface_v1_set_exclusive_zone(ls, w.exclusive_zone)
+	m := w.margin
+	wlr.layer_surface_v1_set_margin(ls, m[.Top], m[.Right], m[.Bottom], m[.Left])
+	kb: wlr.layer_surface_v1_keyboard_interactivity
+	switch w.keyboard {
+	case .None:      kb = .none
+	case .Exclusive: kb = .exclusive
+	case .On_Demand: kb = .on_demand if wl.proxy_get_version(cast(^wl.proxy)ls) >= 4 else .exclusive
+	}
+	wlr.layer_surface_v1_set_keyboard_interactivity(ls, kb)
+}
+
+@(private)
+layer_configure :: proc "c" (data: rawptr, ls: ^wlr.layer_surface_v1, serial, width, height: u32) {
+	w := cast(^Window)data
+	wlr.layer_surface_v1_ack_configure(ls, serial)
+	nw, nh := i32(width), i32(height)
+	if nw == 0 do nw = w.width // compositor leaves the size to us
+	if nh == 0 do nh = w.height
+	w.size = {nw, nh}
+	w.configured = true
+	w.dirty = true
+}
+@(private)
+layer_closed :: proc "c" (data: rawptr, ls: ^wlr.layer_surface_v1) {
+	context = S.ctx
+	window_close(cast(^Window)data)
+}
+@(private)
+layer_listener := wlr.layer_surface_v1_listener {
+	configure = layer_configure,
+	closed    = layer_closed,
+}
+
+@(private)
+xdg_surface_configure :: proc "c" (data: rawptr, xs: ^xdg.surface, serial: u32) {
+	w := cast(^Window)data
+	xdg.surface_ack_configure(xs, serial)
+	w.configured = true
+	w.dirty = true
+}
+@(private)
+xdg_surface_listener := xdg.surface_listener {
+	configure = xdg_surface_configure,
+}
+
+@(private)
+popup_configure :: proc "c" (data: rawptr, p: ^xdg.popup, x, y, width, height: i32) {
+	w := cast(^Window)data
+	w.size = {width, height}
+}
+@(private)
+popup_done :: proc "c" (data: rawptr, p: ^xdg.popup) {
+	context = S.ctx
+	window_close(cast(^Window)data)
+}
+@(private)
+popup_repositioned :: proc "c" (data: rawptr, p: ^xdg.popup, token: u32) {}
+@(private)
+popup_listener := xdg.popup_listener {
+	configure    = popup_configure,
+	popup_done   = popup_done,
+	repositioned = popup_repositioned,
+}
+
+@(private)
+preferred_scale :: proc "c" (data: rawptr, f: ^wpfs.fractional_scale_v1, scale: u32) {
+	w := cast(^Window)data
+	if scale != w.scale120 {
+		w.scale120 = scale
+		w.scale = f32(scale) / 120
+		w.dirty = true
+	}
+}
+@(private)
+frac_listener := wpfs.fractional_scale_v1_listener {
+	preferred_scale = preferred_scale,
+}
+
+// Runs microui, renders and commits one frame. Returns false if no buffer
+// was free (the window stays dirty and is retried on wl_buffer.release).
+@(private)
+window_draw :: proc(w: ^Window) -> bool {
+	lw, lh := w.size[0], w.size[1]
+	pw := i32(math.round(f32(lw) * w.scale))
+	ph := i32(math.round(f32(lh) * w.scale))
+	if pw <= 0 || ph <= 0 do return true
+
+	b := buffer_get(w, pw, ph)
+	if b == nil do return false
+	S.cur_scale120 = w.scale120
+
+	had_input := len(w.events) > 0
+	ui_frame(w)
+	if w.dead do return true // draw callback closed it
+	render(w, b)
+
+	if w.viewport != nil {
+		wp.viewport_set_destination(w.viewport, lw, lh)
+	} else if w.scale120 % 120 == 0 {
+		wl.surface_set_buffer_scale(w.surface, i32(w.scale120 / 120))
+	}
+	wl.surface_attach(w.surface, b.wl_buf, 0, 0)
+	wl.surface_damage_buffer(w.surface, 0, 0, pw, ph)
+	wl.surface_commit(w.surface)
+	b.busy = true
+
+	if had_input do w.settle = true
+	seat_update_cursor(w)
+	return true
+}
+
+@(private)
+ui_frame :: proc(w: ^Window) {
+	ctx := w.ui
+	for &ev in w.events {
+		switch ev.kind {
+		case .Move:     mu.input_mouse_move(ctx, ev.x, ev.y)
+		case .Down:     mu.input_mouse_down(ctx, ev.x, ev.y, ev.button)
+		case .Up:       mu.input_mouse_up(ctx, ev.x, ev.y, ev.button)
+		case .Scroll:   mu.input_scroll(ctx, ev.x, ev.y)
+		case .Key_Down: mu.input_key_down(ctx, ev.key)
+		case .Key_Up:   mu.input_key_up(ctx, ev.key)
+		case .Text:     mu.input_text(ctx, string(ev.text[:ev.text_len]))
+		}
+	}
+	clear(&w.events)
+
+	mu.begin(ctx)
+	opts := mu.Options{.NO_TITLE, .NO_RESIZE, .NO_SCROLL, .NO_CLOSE, .NO_FRAME}
+	// keep the root filling the window when it is resized
+	if cnt := mu.get_container(ctx, "##root"); cnt != nil do cnt.rect = {0, 0, w.size[0], w.size[1]}
+	if mu.begin_window(ctx, "##root", {0, 0, w.size[0], w.size[1]}, opts) {
+		if w.draw != nil do w.draw(w, ctx)
+		mu.end_window(ctx)
+	}
+	mu.end(ctx)
+}
+
+// ---------------------------------------------------------------------------
+// Shared-memory buffers
+// ---------------------------------------------------------------------------
+
+@(private)
+Buffer :: struct {
+	wl_buf: ^wl.buffer,
+	pixels: []u32, // ARGB8888 premultiplied, mmapped memfd
+	w, h:   i32,
+	busy:   bool,  // compositor still reading it
+}
+
+@(private)
+buffer_release :: proc "c" (data: rawptr, b: ^wl.buffer) {
+	(cast(^Buffer)data).busy = false
+}
+@(private)
+buffer_listener := wl.buffer_listener {
+	release = buffer_release,
+}
+
+@(private)
+buffer_destroy :: proc(b: ^Buffer) {
+	if b.wl_buf != nil do wl.buffer_destroy(b.wl_buf)
+	if b.pixels != nil do linux.munmap(raw_data(b.pixels), uint(len(b.pixels) * 4))
+	b^ = {}
+}
+
+@(private)
+buffer_create :: proc(b: ^Buffer, w, h: i32) -> bool {
+	stride := w * 4
+	size := int(stride * h)
+	fd, err := linux.memfd_create("shell-shm", {.CLOEXEC, .ALLOW_SEALING})
+	if err != nil do return false
+	defer linux.close(fd) // the pool keeps its own reference
+	if linux.ftruncate(fd, i64(size)) != nil do return false
+	ptr, merr := linux.mmap(0, uint(size), {.READ, .WRITE}, {.SHARED}, fd, 0)
+	if merr != nil do return false
+
+	pool := wl.shm_create_pool(S.shm, i32(fd), i32(size))
+	b.wl_buf = wl.shm_pool_create_buffer(pool, 0, w, h, stride, .argb8888)
+	wl.shm_pool_destroy(pool)
+	wl.buffer_add_listener(b.wl_buf, &buffer_listener, b)
+	b.pixels = (cast([^]u32)ptr)[:w * h]
+	b.w, b.h = w, h
+	return true
+}
+
+// A free buffer of the requested size, or nil if both are in use.
+@(private)
+buffer_get :: proc(win: ^Window, w, h: i32) -> ^Buffer {
+	for &b in win.buffers {
+		if b.busy do continue
+		if b.wl_buf == nil || b.w != w || b.h != h {
+			buffer_destroy(&b)
+			if !buffer_create(&b, w, h) do return nil
+		}
+		return &b
+	}
+	return nil
+}

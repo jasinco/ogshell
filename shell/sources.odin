@@ -1,0 +1,232 @@
+package shell
+
+// Data sources: timers, child processes, files, unix sockets.
+// They run on the shell's loop; call redraw_all()/window_redraw() from their
+// callbacks when what you show has changed.
+
+import "core:fmt"
+import "core:os"
+import "core:strings"
+import "core:sys/linux"
+import "core:time"
+
+// ---------------------------------------------------------------------------
+// Timers
+// ---------------------------------------------------------------------------
+
+Timer :: struct {
+	callback: proc(t: ^Timer),
+	user:     rawptr,
+	fd:       linux.Fd,
+	watch:    ^Watch,
+}
+
+// Calls `callback` every `interval`. With align, ticks land on wall-clock
+// multiples of the interval (a 1 s clock ticks exactly on the second).
+// With repeat = false it fires once; it then stays allocated until timer_stop.
+timer_start :: proc(interval: time.Duration, callback: proc(t: ^Timer), user: rawptr = nil, align := false, repeat := true) -> ^Timer {
+	fd, err := linux.timerfd_create(.REALTIME if align else .MONOTONIC, {.CLOEXEC, .NONBLOCK})
+	if err != nil do return nil
+	t := new(Timer)
+	t^ = {callback = callback, user = user, fd = fd}
+
+	iv := max(i64(interval), 1)
+	first := iv
+	if align do first = iv - time.to_unix_nanoseconds(time.now()) % iv
+	spec := linux.ITimer_Spec {
+		value = {time_sec = uint(first / 1e9), time_nsec = uint(first % 1e9)},
+	}
+	if repeat do spec.interval = {time_sec = uint(iv / 1e9), time_nsec = uint(iv % 1e9)}
+	linux.timerfd_settime(fd, {}, &spec, nil)
+	t.watch = watch_fd(fd, timer_fire, t)
+	return t
+}
+
+timer_stop :: proc(t: ^Timer) {
+	if t == nil do return
+	unwatch(t.watch)
+	linux.close(t.fd)
+	free(t)
+}
+
+@(private)
+timer_fire :: proc(w: ^Watch, rev: linux.Fd_Poll_Events) {
+	t := cast(^Timer)w.user
+	exp: [8]u8
+	linux.read(t.fd, exp[:])
+	t.callback(t) // last: it may stop (free) the timer
+}
+
+// ---------------------------------------------------------------------------
+// Processes
+// ---------------------------------------------------------------------------
+
+Process :: struct {
+	on_line:   proc(p: ^Process, line: string), // each stdout line, without '\n'
+	on_exit:   proc(p: ^Process, code: int),    // after the last line
+	user:      rawptr,
+	pid:       int,
+
+	handle:    os.Process,
+	out:       ^os.File,
+	out_watch: ^Watch,
+	pid_watch: ^Watch,
+	buf:       [dynamic]u8,
+	exited:    bool,
+	code:      int,
+}
+
+// Runs argv[0] (looked up in PATH) and streams its stdout line by line.
+// Pass nil for on_line to ignore the output. The Process is freed after
+// on_exit returns.
+process_run :: proc(argv: []string, on_line: proc(p: ^Process, line: string) = nil, on_exit: proc(p: ^Process, code: int) = nil, user: rawptr = nil) -> ^Process {
+	p := new(Process)
+	p^ = {on_line = on_line, on_exit = on_exit, user = user}
+
+	desc := os.Process_Desc{command = argv}
+	wr: ^os.File
+	if on_line != nil {
+		r, w, err := os.pipe()
+		if err != nil {
+			free(p)
+			return nil
+		}
+		p.out, wr = r, w
+		desc.stdout = w
+	}
+	h, err := os.process_start(desc)
+	if wr != nil do os.close(wr)
+	if err != nil {
+		fmt.eprintfln("shell: cannot run %v: %v", argv, err)
+		if p.out != nil do os.close(p.out)
+		free(p)
+		return nil
+	}
+	p.handle, p.pid = h, h.pid
+	p.pid_watch = watch_fd(linux.Fd(h.handle), process_exited, p)
+	if p.out != nil do p.out_watch = watch_fd(linux.Fd(os.fd(p.out)), process_readable, p)
+	return p
+}
+
+// Starts a program and forgets about it (it is reaped when it exits).
+exec :: proc(argv: ..string) {
+	process_run(argv)
+}
+
+// Runs a command line through /bin/sh.
+exec_shell :: proc(cmdline: string) {
+	process_run({"/bin/sh", "-c", cmdline})
+}
+
+process_kill :: proc(p: ^Process) {
+	if p != nil && !p.exited do _ = os.process_kill(p.handle)
+}
+
+@(private)
+process_readable :: proc(w: ^Watch, rev: linux.Fd_Poll_Events) {
+	p := cast(^Process)w.user
+	chunk: [4096]u8
+	n, _ := linux.read(linux.Fd(os.fd(p.out)), chunk[:])
+	if n > 0 {
+		append(&p.buf, ..chunk[:n])
+		start := 0
+		for i in 0 ..< len(p.buf) {
+			if p.buf[i] != '\n' do continue
+			p.on_line(p, string(p.buf[start:i]))
+			start = i + 1
+		}
+		remove_range(&p.buf, 0, start)
+		return
+	}
+	// EOF (or error): last partial line, then done with stdout
+	if len(p.buf) > 0 do p.on_line(p, string(p.buf[:]))
+	clear(&p.buf)
+	unwatch(p.out_watch)
+	os.close(p.out)
+	p.out, p.out_watch = nil, nil
+	process_finish(p)
+}
+
+@(private)
+process_exited :: proc(w: ^Watch, rev: linux.Fd_Poll_Events) {
+	p := cast(^Process)w.user
+	state, _ := os.process_wait(p.handle, 0) // reaps; closes the pidfd
+	unwatch(p.pid_watch)
+	p.pid_watch = nil
+	p.exited = true
+	p.code = state.exit_code
+	process_finish(p)
+}
+
+// on_exit once both stdout is drained and the process is reaped.
+@(private)
+process_finish :: proc(p: ^Process) {
+	if !p.exited || p.out != nil do return
+	if p.on_exit != nil do p.on_exit(p, p.code)
+	delete(p.buf)
+	free(p)
+}
+
+// ---------------------------------------------------------------------------
+// Files and sockets
+// ---------------------------------------------------------------------------
+
+// Whole file, trimmed, in the temp allocator ("" on error). Handy for /proc, /sys.
+read_file :: proc(path: string, allocator := context.temp_allocator) -> string {
+	data, err := os.read_entire_file(path, allocator)
+	if err != nil do return ""
+	return strings.trim_space(string(data))
+}
+
+// Connects a blocking, close-on-exec unix stream socket.
+unix_connect :: proc(path: string) -> (linux.Fd, bool) {
+	addr := linux.Sock_Addr_Un{sun_family = .UNIX}
+	if len(path) >= len(addr.sun_path) do return -1, false
+	copy(addr.sun_path[:], path)
+	fd, err := linux.socket(.UNIX, .STREAM, {.CLOEXEC}, .HOPOPT)
+	if err != nil do return -1, false
+	if linux.connect(fd, &addr) != nil {
+		linux.close(fd)
+		return -1, false
+	}
+	return fd, true
+}
+
+// Writes all of s (blocking).
+write_all :: proc(fd: linux.Fd, s: string) -> bool {
+	b := transmute([]u8)s
+	for len(b) > 0 {
+		n, err := linux.write(fd, b)
+		if err == .EINTR do continue
+		if err != nil || n <= 0 do return false
+		b = b[n:]
+	}
+	return true
+}
+
+// Accumulates bytes from a stream and hands out complete lines.
+Line_Reader :: struct {
+	buf: [dynamic]u8,
+}
+
+// Reads what is available. Calls on_line per complete line.
+// Returns false on EOF or error.
+line_reader_read :: proc(lr: ^Line_Reader, fd: linux.Fd, on_line: proc(line: string, user: rawptr), user: rawptr = nil) -> bool {
+	chunk: [8192]u8
+	n, err := linux.read(fd, chunk[:])
+	if err == .EAGAIN || err == .EINTR do return true
+	if err != nil || n <= 0 do return false
+	append(&lr.buf, ..chunk[:n])
+	start := 0
+	for i in 0 ..< len(lr.buf) {
+		if lr.buf[i] != '\n' do continue
+		on_line(string(lr.buf[start:i]), user)
+		start = i + 1
+	}
+	remove_range(&lr.buf, 0, start)
+	return true
+}
+
+line_reader_destroy :: proc(lr: ^Line_Reader) {
+	delete(lr.buf)
+}

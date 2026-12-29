@@ -1,5 +1,6 @@
 #!/bin/sh
 # Build ogbar. Builds the vendored ThorVG static library first if needed.
+# Needs fcft + pixman installed (pacman -S fcft).
 #   ./build.sh          release build
 #   ./build.sh debug    debug build
 #   ./build.sh run      release build, then run
@@ -8,11 +9,13 @@ cd "$(dirname "$0")"
 
 if [ ! -f build/thorvg/src/libthorvg-1.a ]; then
 	git submodule update --init deps/thorvg deps/odin-wayland
-	# CPU engine + TTF loader + C API only; no threads/OpenMP, no SVG/Lottie.
+	# CPU engine + C API only: no loaders (text is fcft's job), no threads/OpenMP.
+	# partial=false: with partial rendering, draw(clear=false) still clears the
+	# bounding box of every new shape, which breaks drawing in several passes.
 	meson setup build/thorvg deps/thorvg --buildtype=release \
 		-Ddefault_library=static -Dstatic=true \
-		-Dengines=cpu -Dloaders=ttf -Dsavers= -Dbindings=capi \
-		-Dthreads=false -Dextra= -Dtests=false -Db_pie=true
+		-Dengines=cpu -Dloaders= -Dsavers= -Dbindings=capi \
+		-Dthreads=false -Dextra= -Dtests=false -Db_pie=true -Dpartial=false
 	ninja -C build/thorvg
 fi
 
