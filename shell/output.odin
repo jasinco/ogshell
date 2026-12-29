@@ -61,9 +61,9 @@ output_geometry :: proc "c" (data: rawptr, out: ^wl.output, x, y, pw, ph: i32, s
 	o.x, o.y = x, y
 }
 @(private)
-output_mode :: proc "c" (data: rawptr, out: ^wl.output, flags: wl.output_mode, w, h, refresh: i32) {
+output_mode :: proc "c" (data: rawptr, out: ^wl.output, flags: wl.output_mode_flags, w, h, refresh: i32) {
 	o := cast(^Output)data
-	if i32(flags) & i32(wl.output_mode.current) != 0 do o.width, o.height = w, h
+	if .current in flags do o.width, o.height = w, h
 }
 @(private)
 output_done :: proc "c" (data: rawptr, out: ^wl.output) {

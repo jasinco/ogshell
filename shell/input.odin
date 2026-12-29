@@ -121,11 +121,11 @@ seat_destroy :: proc() {
 // ---------------------------------------------------------------------------
 
 @(private)
-seat_capabilities :: proc "c" (data: rawptr, seat: ^wl.seat, caps: wl.seat_capability) {
+seat_capabilities :: proc "c" (data: rawptr, seat: ^wl.seat, caps: wl.seat_capability_flags) {
 	context = S.ctx
 	s := &S.seat
-	has_pointer := i32(caps) & i32(wl.seat_capability.pointer) != 0
-	has_keyboard := i32(caps) & i32(wl.seat_capability.keyboard) != 0
+	has_pointer := .pointer in caps
+	has_keyboard := .keyboard in caps
 
 	if has_pointer && s.pointer == nil {
 		s.pointer = wl.seat_get_pointer(seat)
@@ -268,7 +268,7 @@ keyboard_keymap :: proc "c" (data: rawptr, k: ^wl.keyboard, format: wl.keyboard_
 	s.keymap, s.state = keymap, state
 }
 @(private)
-keyboard_enter :: proc "c" (data: rawptr, k: ^wl.keyboard, serial: u32, surf: ^wl.surface, keys: wl.array) {
+keyboard_enter :: proc "c" (data: rawptr, k: ^wl.keyboard, serial: u32, surf: ^wl.surface, keys: ^wl.array) {
 	context = S.ctx
 	S.seat.kb_focus = window_for_surface(surf)
 }

@@ -180,8 +180,7 @@ popup_open :: proc(parent: ^Window, anchor: mu.Rect, desc: Window_Desc, placemen
 		xdg.positioner_set_anchor(pos, .left)
 		xdg.positioner_set_gravity(pos, .left)
 	}
-	adj := i32(xdg.positioner_constraint_adjustment.slide_x) | i32(xdg.positioner_constraint_adjustment.slide_y) | i32(xdg.positioner_constraint_adjustment.flip_x) | i32(xdg.positioner_constraint_adjustment.flip_y)
-	xdg.positioner_set_constraint_adjustment(pos, xdg.positioner_constraint_adjustment(adj))
+	xdg.positioner_set_constraint_adjustment(pos, {.slide_x, .slide_y, .flip_x, .flip_y})
 
 	if parent.kind == .Popup {
 		w.popup = xdg.surface_get_popup(w.xdg_surface, parent.xdg_surface, pos)
