@@ -39,7 +39,7 @@ Tested on niri. The toolkit should work on any compositor with `zwlr_layer_shell
 
 ## Dependencies
 
-- Odin (built with `dev-2026-12`)
+- Odin `dev-2026-12a`. With [mise](https://mise.jdx.dev), `mise install` gets it (`mise.toml`).
 - libwayland-client, libxkbcommon
 - meson, ninja and a C++ compiler, to build ThorVG
 - fcft (pulls in pixman, fontconfig, FreeType, HarfBuzz and utf8proc)
