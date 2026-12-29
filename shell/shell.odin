@@ -29,6 +29,7 @@ import "base:runtime"
 import "core:fmt"
 import "core:os"
 import "core:sys/linux"
+import "core:sys/posix"
 
 import mu "vendor:microui"
 
@@ -40,6 +41,7 @@ import xdg "../deps/odin-wayland/xdg"
 import wlr "../protocols/wlr"
 import wpcs "../protocols/wpcs"
 import wpfs "../protocols/wpfs"
+import zwpii "../protocols/zwpii"
 
 Config :: struct {
 	app_id:         string, // default layer namespace and IPC socket name
@@ -83,11 +85,14 @@ Shell :: struct {
 	viewporter:   ^wp.viewporter,
 	frac_mgr:     ^wpfs.fractional_scale_manager_v1,
 	cursor_mgr:   ^wpcs.cursor_shape_manager_v1,
+	idle_mgr:     ^zwpii.idle_inhibit_manager_v1,
 
 	seat:         Seat,
 	outputs:      [dynamic]^Output,
 	windows:      [dynamic]^Window,
 	watches:      [dynamic]^Watch,
+	processes:    [dynamic]^Process,
+	signal_pipe:  [2]linux.Fd,
 
 	canvas:       tvg.Canvas,
 	shaping:      bool, // fcft has HarfBuzz text-run shaping
@@ -131,6 +136,11 @@ windows :: proc() -> []^Window {
 	return S.windows[:]
 }
 
+// The context the shell runs callbacks with (for "c" callbacks of C libraries).
+default_context :: proc "contextless" () -> runtime.Context {
+	return S.ctx
+}
+
 app_id :: proc() -> string {
 	return S.cfg.app_id
 }
@@ -164,6 +174,8 @@ registry_global :: proc "c" (data: rawptr, reg: ^wl.registry, name: u32, iface: 
 		S.viewporter = cast(^wp.viewporter)wl.registry_bind(reg, name, &wp.viewporter_interface, 1)
 	case wpfs.fractional_scale_manager_v1_interface.name:
 		S.frac_mgr = cast(^wpfs.fractional_scale_manager_v1)wl.registry_bind(reg, name, &wpfs.fractional_scale_manager_v1_interface, 1)
+	case zwpii.idle_inhibit_manager_v1_interface.name:
+		S.idle_mgr = cast(^zwpii.idle_inhibit_manager_v1)wl.registry_bind(reg, name, &zwpii.idle_inhibit_manager_v1_interface, 1)
 	case wpcs.cursor_shape_manager_v1_interface.name:
 		S.cursor_mgr = cast(^wpcs.cursor_shape_manager_v1)wl.registry_bind(reg, name, &wpcs.cursor_shape_manager_v1_interface, 1)
 	}
@@ -211,6 +223,8 @@ run :: proc(cfg: Config) -> int {
 
 	if !init() do return 1
 	if !ipc_listen() do return 1
+	catch_signals()
+	profile_start()
 	if S.cfg.setup != nil do S.cfg.setup()
 
 	// Outputs' first `done` (and so output_added) arrives here.
@@ -222,6 +236,25 @@ run :: proc(cfg: Config) -> int {
 	if S.cfg.shutdown != nil do S.cfg.shutdown()
 	cleanup()
 	return 0
+}
+
+// SIGTERM, SIGINT and SIGHUP end the loop, so cleanup runs and helper
+// processes are stopped. A handler and a pipe rather than a signalfd: that
+// needs the signals blocked, which programs we start would inherit.
+@(private)
+catch_signals :: proc() {
+	if linux.pipe2(&S.signal_pipe, {.CLOEXEC, .NONBLOCK}) != nil do return
+	watch_fd(S.signal_pipe[0], proc(w: ^Watch, rev: linux.Fd_Poll_Events) {quit()})
+	// libc's sigaction, not core:sys/linux's: that one's return trampoline
+	// crashes in unoptimised builds.
+	for sig in ([]posix.Signal{.SIGTERM, .SIGINT, .SIGHUP}) {
+		act: posix.sigaction_t
+		act.sa_handler = proc "c" (sig: posix.Signal) {
+			b := [1]u8{1}
+			linux.write(S.signal_pipe[1], b[:])
+		}
+		posix.sigaction(sig, &act, nil)
+	}
 }
 
 @(private)
@@ -263,7 +296,7 @@ loop :: proc() {
 	fds: [dynamic]linux.Poll_Fd
 	defer delete(fds)
 
-	for S.running {
+	run: for S.running {
 		pending := false
 		for w in S.windows {
 			if w.dead || !w.configured do continue
@@ -284,7 +317,8 @@ loop :: proc() {
 		if !S.running do break
 
 		for wl.display_prepare_read(S.display) != 0 {
-			wl.display_dispatch_pending(S.display)
+			if wl.display_dispatch_pending(S.display) < 0 do break run
+			pending = true // it may have made a window dirty: draw before sleeping
 		}
 		wl.display_flush(S.display)
 
@@ -304,6 +338,7 @@ loop :: proc() {
 			if wl.display_read_events(S.display) < 0 do break
 		} else {
 			wl.display_cancel_read(S.display)
+			if fds[0].revents & {.HUP, .ERR} != {} do break
 		}
 		if wl.display_dispatch_pending(S.display) < 0 do break
 
@@ -342,6 +377,7 @@ reap :: proc() {
 @(private)
 cleanup :: proc() {
 	for w in S.windows do window_close(w)
+	processes_stop()
 	reap()
 	ipc_close()
 	fonts_destroy()

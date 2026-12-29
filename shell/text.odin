@@ -55,6 +55,7 @@ font_get :: proc(font: mu.Font, scale120: u32) -> ^fcft.Font {
 	}
 	// Outputs rarely have more than a couple of scales; drop the oldest beyond 4.
 	if len(spec.cache) >= 4 {
+		width_cache_clear()
 		fcft.destroy(spec.cache[0].font)
 		ordered_remove(&spec.cache, 0)
 	}
@@ -65,6 +66,7 @@ font_get :: proc(font: mu.Font, scale120: u32) -> ^fcft.Font {
 @(private)
 fonts_destroy :: proc() {
 	for spec in all_fonts {
+		width_cache_clear()
 		for e in spec.cache do fcft.destroy(e.font)
 		delete(spec.cache)
 		delete(spec.pattern)
@@ -118,9 +120,27 @@ run_width_px :: proc(r: Run) -> i32 {
 text_width :: proc(s: string, font: mu.Font = nil) -> i32 {
 	f := font_get(font, S.cur_scale120)
 	if f == nil do return 0
+	// Shaping is the expensive part, and bars measure the same strings
+	// several times a frame and every frame: cache widths per fcft font
+	// (which is per scale too).
+	key := Width_Key{f, s}
+	if w, ok := width_cache[key]; ok do return w
 	r := run_make(f, s)
 	defer run_free(r)
-	return i32(math.ceil(f32(run_width_px(r)) * 120 / f32(S.cur_scale120)))
+	w := i32(math.ceil(f32(run_width_px(r)) * 120 / f32(S.cur_scale120)))
+	if len(width_cache) >= 2048 do width_cache_clear()
+	width_cache[Width_Key{f, strings.clone(s)}] = w
+	return w
+}
+
+@(private) Width_Key :: struct {font: ^fcft.Font, s: string}
+@(private) width_cache: map[Width_Key]i32
+
+// Also needed whenever an fcft font is destroyed (its address may be reused).
+@(private)
+width_cache_clear :: proc() {
+	for k in width_cache do delete(k.s)
+	clear(&width_cache)
 }
 
 // Line height of a font in logical px.

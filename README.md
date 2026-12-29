@@ -1,6 +1,8 @@
 # ogbar
 
-A small toolkit for writing Wayland desktop shells in Odin, in the spirit of [Quickshell](https://quickshell.org): you write your shell as code, and `shell/` handles Wayland, input, rendering and the event loop. `main.odin` is an example shell built with it: a bar on every screen, a calendar popup and a launcher.
+A small toolkit for writing Wayland desktop shells in Odin, in the spirit of [Quickshell](https://quickshell.org): you write your shell as code, and `shell/` handles Wayland, input, rendering and the event loop. Services (audio, network, Bluetooth, power, media, tray, notifications, …) live in `shell/<name>/` packages.
+
+On this branch the program is a status bar with the features of [ashell](https://github.com/MalpenZibo/ashell) (v0.12), configured in `config.odin` with the defaults taken from `~/.config/ashell/config.toml`.
 
 Everything is drawn on the CPU:
 
@@ -19,7 +21,8 @@ Branches:
 | `main` | SDL3 |
 | `cpu-render` | stb_truetype, no UI library |
 | `blend2d-microui` | Blend2D + microui |
-| `thorvg-microui` | ThorVG shapes + fcft text + microui, as the `shell/` toolkit (this one) |
+| `thorvg-microui` | ThorVG shapes + fcft text + microui, as the `shell/` toolkit, with a small example shell |
+| `ashell` | the same toolkit plus services, and an ashell-style bar (this one) |
 
 After switching branches, run `git submodule update --init`, because each branch uses different submodules.
 
@@ -31,12 +34,15 @@ Tested on niri. The toolkit should work on any compositor with `zwlr_layer_shell
 - libwayland-client, libxkbcommon
 - meson, ninja and a C++ compiler, to build ThorVG
 - fcft (pulls in pixman, fontconfig, FreeType, HarfBuzz and utf8proc)
-- Fonts: the default font is the fontconfig pattern `FONT` in `main.odin` (default `Noto Sans:weight=medium`). Install fonts for the fallbacks you want, e.g. noto-fonts-cjk and noto-fonts-emoji.
+- libsystemd (sd-bus, for D-Bus)
+- Fonts: `config.font` (default `CommitMonoAlt1,MartianMono Nerd Font Propo`). The icons are Nerd Font (Material Design) glyphs, so a Nerd Font must be installed. Install fonts for the fallbacks you want, e.g. noto-fonts-cjk and noto-fonts-emoji.
+- Run-time tools, only for the modules that use them: `pactl` (audio, PipeWire or PulseAudio), `ip` (system info), `curl` (weather). D-Bus services used when present: NetworkManager, UPower, BlueZ, logind (brightness), power-profiles-daemon, MPRIS players, StatusNotifierItem apps. Airplane mode uses `/dev/rfkill` (writable by logged-in users on most distributions).
 
 On Arch:
 
 ```sh
-sudo pacman -S wayland libxkbcommon fcft noto-fonts noto-fonts-cjk noto-fonts-emoji meson ninja gcc
+sudo pacman -S wayland libxkbcommon fcft systemd-libs noto-fonts noto-fonts-cjk noto-fonts-emoji meson ninja gcc \
+  libpulse networkmanager iproute2 curl upower bluez
 ```
 
 Clone with submodules, or initialize them afterwards. `build.sh` does this for you.
@@ -54,45 +60,84 @@ git clone --recursive <repo>
 ./build.sh run      # build and run
 ```
 
-On first run, `build.sh` builds `build/thorvg/src/libthorvg-1.a` (~560 KB) from the `deps/thorvg` submodule, pinned to tag **v1.1.4**, with these settings:
+On first run, `build.sh` builds `build/thorvg/src/libthorvg-1.a` (~800 KB) from the `deps/thorvg` submodule, pinned to tag **v1.1.4**, with these settings:
 
 - `engines=cpu`: software rasterizer only.
-- `loaders=` (none): ThorVG doesn't draw text here, so no font loader, and no SVG, Lottie or images.
+- `loaders=svg,png`: tray and notification icons. No font loader (fcft draws the text), no Lottie.
 - `bindings=capi`: the C API that the Odin binding uses.
 - `threads=false`, `extra=`: no task scheduler, no OpenMP; rendering is synchronous.
 - `partial=false`: no partial rendering. With it, `canvas_draw(clear = false)` still clears the bounding box of every new shape, which punched transparent holes at rounded corners when drawing in several passes.
 - `default_library=static`, `static=true`
 
-After that, plain `odin build . -out:ogbar` works too. To rebuild ThorVG (after moving the submodule to another tag, or if your `build/thorvg` predates `partial=false`), run `rm -rf build/thorvg` and then `./build.sh`. To enable SVG icons later, add `svg` to `-Dloaders` and bind `tvg_picture_*`.
+After that, plain `odin build . -out:ogbar` works too. To rebuild ThorVG (after moving the submodule to another tag, after changing the options, or when meson complains that the build directory was made by another meson version), run `rm -rf build/thorvg` and then `./build.sh`.
 
 fcft has no `pkg-config` entry that works on its own here: its `.pc` file requires `tllist`, a header-only library that isn't installed. The binding links `-lfcft -lpixman-1` directly, so this doesn't matter.
 
 Ctrl-C (SIGINT) kills it without cleanup. The compositor removes the surfaces when the connection closes, and the next start replaces the stale IPC socket. `ogbar msg quit` exits cleanly.
 
-## The example shell
+## The bar
 
-- **Bar on every output.** Bars come and go with monitors.
-  - Left: niri workspaces of that output. Click to switch, scroll over them to move up or down.
-  - Then the focused window's title, if that window is on this output.
-  - Centre: the clock. **Click** opens a calendar popup (click outside to close; ‹ › change month, the title returns to today). **Right-click** toggles the date.
-  - Right: keyboard layout (if more than one), load, memory, battery.
-- **Launcher**: `ogbar msg launcher` opens a prompt over the focused output. Type a command; programs in `$PATH` starting with it are listed. ↑/↓ select, Tab completes, Enter runs (through niri's `spawn` with `/bin/sh -c`), Esc closes.
-- **IPC**: `ogbar msg <command>` talks to the running instance:
+Everything is configured in `config.odin` (a `Config` struct literal and a `Theme`; rebuild after changing it). The defaults mirror your ashell config: the Kanso palette, CommitMonoAlt1, a solid bar at the top on every output, and the modules `Workspaces | Tempo | SystemInfo, Tray, [Privacy, Settings]`. A slot that lists several modules is drawn as one pill.
 
-  | Command | Does |
-  |---|---|
-  | `launcher` | toggle the launcher |
-  | `calendar` | toggle the calendar on the focused output's bar (no click needed) |
-  | `outputs` | list outputs |
-  | `ping`, `quit` | built in |
+To try every module at once: `odin build . -define:OGBAR_DEMO=true -out:ogbar-demo`. It uses harmless stand-in commands for updates and custom modules.
 
-  Bind them in niri's config:
+| Module | Shows | Interaction |
+|---|---|---|
+| `Workspaces` | niri workspaces of every output (`All`) or this one (`MonitorSpecific*`), active one filled in its monitor's colour, urgent in the danger colour; `ws_filling` + `ws_max` add empty slots; `ws_names` | click switches, scroll moves up/down (`ws_invert_scroll`) |
+| `WindowTitle` | focused window's title or app id (`title_mode`), shortened to `head…tail` | — |
+| `SystemInfo` | CPU, memory, swap, disks, IP, download/upload, temperature, coloured by the warn/alert thresholds | click: menu with all of them |
+| `KeyboardLayout` | niri's current layout (`layout_labels` renames), hidden with one layout | click/scroll switches |
+| `KeyboardSubmap` | Hyprland/MangoWC only; draws nothing on niri | — |
+| `Tray` | StatusNotifierItem icons (theme icons, pixmaps, symbolic icons recoloured), attention dot; passive items and `tray_blocklist` regexes hidden | left: menu (or activate if it has none), right: activate, middle: secondary activate |
+| `Tempo` | clock in `clock_formats` (strftime subset), optional time-zone label and weather | click: calendar (+ weather) menu, right-click cycles formats, scroll cycles `timezones` |
+| `Privacy` | microphone in use, camera open, screencast (niri), in the warning colour | — |
+| `Settings` | `settings_indicators`: idle inhibitor, power profile, volume, mic muted, Bluetooth, network, VPN, battery (`battery_format`), brightness, peripheral batteries | click: settings panel, scroll: volume |
+| `MediaPlayer` | MPRIS: play state, `artist - title` | `media_left/middle/right` (menu, prev, play/pause, next), scroll: player volume |
+| `Notifications` | bell (crossed out in do-not-disturb) and count | click: notification centre, right-click: do not disturb |
+| `Updates` | count from `updates_check_cmd` (lines `name old -> new`), every `updates_interval` | click: list, Update (`updates_cmd`) and Check now |
+| `Custom` | `custom_modules`: icon/text, `listen_cmd` printing Waybar-style JSON lines (`text`, `alt`, `tooltip`), `icons` regexes on `alt`, `alert` regex shows a red dot | click `command`, right/middle/scroll commands |
 
-  ```kdl
-  binds {
-      Mod+D { spawn "/path/to/ogbar" "msg" "launcher"; }
-  }
-  ```
+**Menus** open under their module over a dimmed full-screen overlay (`menu_backdrop`); click outside or press Esc to close. Only one is open at a time.
+
+- **Settings**: battery with time left, health and charge cycles, and peripheral batteries; lock and power buttons. Sliders for volume, microphone, screen brightness (through logind, no root needed) and the keyboard backlight; clicking the slider's icon mutes. Tiles: Wi-Fi, VPN, Bluetooth (each with a chevron to a list), wired, power profile, idle inhibitor, airplane mode, do not disturb, `custom_buttons` (with an optional `status_command` that makes them toggles). Sub-pages: output and input devices, Wi-Fi networks (connect, disconnect, rescan, password for new secured networks), VPN connections, Bluetooth devices (connect/disconnect, battery), and the power menu (`lock_cmd`, `suspend_cmd`, `hibernate_cmd`, `reboot_cmd`, `shutdown_cmd`, `logout_cmd`). Optional "More…" commands per list.
+- **System info**, **calendar** (‹ › change month, the title returns to today; Monday first) with **weather** when `weather_location` is set, **tray menus** (dbusmenu, with submenus, check and radio items), **media** (all players: prev / play-pause / next, volume, raise), **notification centre** (actions, dismiss, clear all, do not disturb), **updates**.
+
+**Overlays**:
+
+- **OSD** at the bottom of the screen for IPC volume, microphone, brightness, airplane-mode and idle-inhibitor changes (`osd`, `osd_timeout_ms`).
+- **Toasts** for new notifications (`toast_position`, `toast_timeout_ms`, `toast_limit`). Critical ones stay until dismissed; do not disturb hides the rest.
+
+**Notifications** only work when no other daemon (mako, dunst, swaync, …) owns `org.freedesktop.Notifications`. Otherwise the module shows a crossed-out bell, and the centre explains why. The **tray** registers as a host with an existing `StatusNotifierWatcher`, or becomes the watcher itself, and takes over if the watcher exits.
+
+**Weather** is off by default, because it makes network requests: set `weather_location` to `{city = "Taipei"}`, `{lat = 25.03, lon = 121.56}` or `{current = true}` (IP geolocation through ip-api.com). Forecasts come from Open-Meteo every 30 minutes.
+
+**IPC**: `ogbar msg <command>`, the same commands as ashell, plus a few:
+
+| Command | Does |
+|---|---|
+| `toggle-visibility`, `set-visibility true\|false` | hide or show the bars |
+| `volume-up`, `volume-down`, `volume-toggle-mute` | default output, by `volume_step`, up to `max_volume` |
+| `microphone-up`, `microphone-down`, `microphone-toggle-mute` | default input |
+| `brightness-up`, `brightness-down` | screen backlight, 5 % |
+| `toggle-airplane-mode`, `toggle-idle-inhibitor` | |
+| `menu settings\|sysinfo\|tempo\|media\|notifications\|updates [page]` | open a menu without clicking; for settings, `page` is `output`, `input`, `wifi`, `bluetooth`, `vpn` or `power` |
+| `launcher` | a small program launcher |
+| `outputs`, `ping`, `quit` | |
+
+Bind them in niri's config, for example:
+
+```kdl
+binds {
+    XF86AudioRaiseVolume  allow-when-locked=true { spawn "ogbar" "msg" "volume-up"; }
+    XF86AudioLowerVolume  allow-when-locked=true { spawn "ogbar" "msg" "volume-down"; }
+    XF86AudioMute         allow-when-locked=true { spawn "ogbar" "msg" "volume-toggle-mute"; }
+    XF86MonBrightnessUp   allow-when-locked=true { spawn "ogbar" "msg" "brightness-up"; }
+    XF86MonBrightnessDown allow-when-locked=true { spawn "ogbar" "msg" "brightness-down"; }
+    Mod+D { spawn "ogbar" "msg" "launcher"; }
+}
+```
+
+Run only one bar at a time in practice: ogbar and ashell side by side both reserve space, and only one of them can be the notification daemon or the tray watcher.
 
 ## Writing a shell with `shell/`
 
@@ -156,7 +201,14 @@ Rules of thumb:
 ## Layout
 
 ```
-main.odin                                  the example shell (the "config")
+main.odin                                  setup, bars, IPC, shared helpers
+config.odin                                the configuration, theme and icons
+bar.odin                                   the bar modules
+menus.odin                                 the menus
+settings.odin                              the settings panel
+overlays.odin                              OSD and toasts
+extras.odin                                updates, custom modules, strftime
+launcher.odin                              the launcher
 shell/                                     the toolkit (package shell)
   shell.odin                               Config, run, event loop, registry, fd watches
   output.odin                              wl_output tracking
@@ -164,15 +216,28 @@ shell/                                     the toolkit (package shell)
   input.odin                               seat, pointer, keyboard (xkb), key repeat, cursor
   render.odin                              microui commands -> layers -> ThorVG + fcft
   text.odin                                fonts per scale, measuring
-  widgets.odin                             label, button, row layout
+  widgets.odin                             label, button, row layout, slider, progress, fit_text
+  image.odin                               images (SVG, PNG, raw ARGB), icon-theme lookup
   sources.odin                             timers, processes, files, unix sockets
   ipc.odin                                 the `<app> msg` socket
-shell/niri/niri.odin                       niri IPC service (package niri)
+shell/dbus/dbus.odin                       D-Bus on sd-bus: calls, properties, signals, serving objects
+shell/niri/niri.odin                       niri IPC: workspaces, windows, layouts, screencasts
+shell/audio/audio.odin                     sinks/sources/volume/recording apps (pactl)
+shell/network/network.odin                 Wi-Fi, wired, VPN (NetworkManager D-Bus), airplane mode (/dev/rfkill)
+shell/bluetooth/bluetooth.odin             adapter and devices (BlueZ)
+shell/power/power.odin                     batteries, brightness, keyboard backlight, power profiles (UPower, logind)
+shell/mpris/mpris.odin                     media players (MPRIS)
+shell/tray/tray.odin                       system tray host and watcher (StatusNotifierItem, dbusmenu)
+shell/notifd/notifd.odin                   notification daemon
+shell/sysinfo/sysinfo.odin                 CPU, memory, disks, temperature, network rates (/proc, /sys)
+shell/privacy/privacy.odin                 camera in use (/proc/*/fd)
+shell/weather/weather.odin                 Open-Meteo forecasts (curl)
 build.sh                                   builds ThorVG (once), then ogbar
 bindings/thorvg/thorvg.odin                HAND-WRITTEN minimal ThorVG C bindings
 bindings/fcft/fcft.odin                    HAND-WRITTEN fcft 3.x bindings
 bindings/pixman/pixman.odin                HAND-WRITTEN minimal pixman bindings
 bindings/xkbcommon/xkbcommon.odin          HAND-WRITTEN minimal xkbcommon bindings
+bindings/sdbus/sdbus.odin                  HAND-WRITTEN sd-bus bindings (non-variadic API only)
 deps/odin-wayland/                         submodule: yasinkaraaslan/odin-wayland
 deps/thorvg/                               submodule: thorvg/thorvg (tag v1.1.4)
 build/thorvg/                              ThorVG build output (gitignored)
@@ -182,6 +247,8 @@ protocols/fractional-scale-v1.xml          protocol XML from wayland-protocols (
 protocols/wpfs/fractional_scale.odin       GENERATED bindings (package wpfs)
 protocols/cursor-shape-v1.xml              protocol XML from wayland-protocols (staging)
 protocols/wpcs/cursor_shape.odin           GENERATED bindings (package wpcs)
+protocols/idle-inhibit-unstable-v1.xml     protocol XML from wayland-protocols (unstable)
+protocols/zwpii/idle_inhibit.odin          GENERATED bindings (package zwpii)
 ```
 
 `wp_viewporter` and `xdg_wm_base` come ready-made from `deps/odin-wayland/wp` and `deps/odin-wayland/xdg`.
@@ -291,6 +358,16 @@ sed -i '0,/^package wpcs$/s//package wpcs\nimport wp "..\/..\/deps\/odin-wayland
 cd ../.. && odin check protocols/wpcs -no-entry-point
 ```
 
+### idle-inhibit (no fixes needed)
+
+```sh
+curl -fsSL -o protocols/idle-inhibit-unstable-v1.xml \
+  https://gitlab.freedesktop.org/wayland/wayland-protocols/-/raw/main/unstable/idle-inhibit/idle-inhibit-unstable-v1.xml
+cd protocols/zwpii
+/tmp/wl-scanner ../idle-inhibit-unstable-v1.xml idle_inhibit.odin zwpii false false ../../deps/odin-wayland
+cd ../.. && odin check protocols/zwpii -no-entry-point
+```
+
 ## How it works
 
 1. **Globals.** `wl_compositor`, `wl_shm`, `wl_seat` (v5), every `wl_output` (v4) and `zwlr_layer_shell_v1`; if available `xdg_wm_base` (popups), `wp_viewporter`, `wp_fractional_scale_manager_v1` and `wp_cursor_shape_manager_v1`. Outputs are announced on their first `done`; `global_remove` closes their windows.
@@ -333,10 +410,27 @@ Measured on niri at 1.5×; flat over time, no GPU memory:
 | ThorVG + microui, ThorVG text (`e0e64f7`) | ~7–9 MB | ~2.3–4.4 MB |
 | ThorVG + fcft + microui, single bar (`thorvg-microui`, before `shell/`) | ~16 MB | ~5 MB |
 | Example shell on `shell/` (bar, calendar, launcher, niri) | ~24 MB | ~12 MB |
+| ashell-style bar (`ashell`), your config, idle | ~25 MB | ~12 MB, plus ~0.7 MB for its `pactl subscribe` |
+| for comparison: ashell 0.12.1, same config | ~58 MB | ~33 MB, plus ~70 MB GPU |
 
 The example shell was measured after the launcher and the calendar had been opened, and stayed flat over 60 calendar open/close cycles. Compared with the single bar, it loads a second (bold) font, the fallback font for a symbol in the window title, the niri state and the list of programs in `$PATH`; I haven't measured how much each one costs.
 
 With fcft, total resident memory is mostly fontconfig's memory-mapped font cache, which other programs share, so ogbar's own share (PSS) stays around 5 MB. Fallback fonts are only loaded when a character needs them, so showing CJK text or emoji raises memory by the size of those fonts.
+
+Idle CPU, same 60 s: ogbar ~0.7 %, ashell ~0.5 %. `SHELL_PROFILE=1 ./ogbar` prints frames drawn and time spent drawing every 10 s (about 2 ms a frame on this laptop, ~1.3 frames a second idle).
+
+### Checking for leaks
+
+```sh
+# Odin allocations: live total every 10 s, bad frees, and the holders at exit
+odin build . -debug -define:OGBAR_TRACK=true -out:ogbar-track
+# use-after-free, overflows and leaks, including inside the C libraries
+odin build . -debug -sanitize:address -out:ogbar-asan
+```
+
+Run it, open and close things (`ogbar msg menu ...`), then `ogbar msg quit`. The live total should level off; about 4,000 of the allocations are the launcher's program list.
+
+The ashell-style bar runs more services (D-Bus on two buses, NetworkManager, UPower, BlueZ, the tray with its icons, a `pactl subscribe` child process) and links ThorVG's SVG and PNG loaders. After opening every menu, 120 more open/close cycles added 32 kB and then stayed flat.
 
 ## Known limitations / TODO
 
@@ -345,5 +439,7 @@ With fcft, total resident memory is mostly fontconfig's memory-mapped font cache
 - Rects partly cut by a clip rect lose the rounding on the cut side (microui clips them to plain rects before the toolkit sees them).
 - Only the first `wl_seat` is used. No touch or tablet input, no input method (`zwp_text_input_v3`), no clipboard for microui's textbox (Ctrl+C/V stay inside the textbox).
 - Output changes after the first `done` (mode, scale) update the `Output` struct but don't call `output_added` again; windows follow scale changes through fractional-scale.
-- No services yet beyond niri: system tray (StatusNotifierItem), notifications, PipeWire/PulseAudio volume, MPRIS and network would each be a package like `shell/niri`, most of them over D-Bus, for which there is no binding yet.
-- No image loading (icons, wallpapers): ThorVG is built without loaders. Adding `png`/`svg` to `-Dloaders` and binding `tvg_picture_*` would enable it.
+- Compared with ashell: no tooltips (custom modules' `tooltip` is read but not shown), no Hyprland/Sway support (workspaces, title and layouts come from niri), no `KeyboardSubmap`, no scroll on menus with very long lists (lists are capped instead), no hover menus. The OSD only shows for IPC changes, as in ashell.
+- Audio goes through `pactl` child processes instead of the native PulseAudio/PipeWire API, so each audio change starts a process (sliders are rate-limited to one change per 60 ms).
+- New Wi-Fi networks get a password only (WPA/WPA2/WPA3 personal); enterprise networks (802.1X, e.g. eduroam) need a saved connection made elsewhere, or a `wifi_more_cmd`.
+- Camera detection only sees processes of your own user.

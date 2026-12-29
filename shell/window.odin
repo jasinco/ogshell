@@ -1,6 +1,9 @@
 package shell
 
+import "core:fmt"
 import "core:math"
+import "core:os"
+import "core:time"
 import "core:strings"
 import "core:sys/linux"
 
@@ -11,6 +14,7 @@ import wp "../deps/odin-wayland/wp"
 import xdg "../deps/odin-wayland/xdg"
 import wlr "../protocols/wlr"
 import wpfs "../protocols/wpfs"
+import zwpii "../protocols/zwpii"
 
 Layer :: enum {Background, Bottom, Top, Overlay}
 Edge :: enum {Top, Bottom, Left, Right}
@@ -70,6 +74,10 @@ Window :: struct {
 	scale120:      u32,
 	buffers:       [2]Buffer,
 	events:        [dynamic]Input_Event,
+
+	inhibitor:     ^zwpii.idle_inhibitor_v1,
+	menu:          bool,    // opened with menu_open
+	panel:         mu.Rect, // a menu's panel; clicks outside close it
 
 	configured:    bool,
 	dirty:         bool,
@@ -165,7 +173,7 @@ popup_open :: proc(parent: ^Window, anchor: mu.Rect, desc: Window_Desc, placemen
 window_close :: proc(w: ^Window) {
 	if w == nil || w.dead do return
 	w.dead = true
-	for p in w.popups do window_close(p)
+	for len(w.popups) > 0 do window_close(w.popups[len(w.popups) - 1]) // removes itself from the list
 	if w.parent != nil {
 		for p, i in w.parent.popups do if p == w {
 			ordered_remove(&w.parent.popups, i)
@@ -175,18 +183,68 @@ window_close :: proc(w: ^Window) {
 	seat_forget(w)
 	if w.closed != nil do w.closed(w)
 
+	if w.inhibitor != nil do zwpii.idle_inhibitor_v1_destroy(w.inhibitor)
 	if w.popup != nil do xdg.popup_destroy(w.popup)
 	if w.xdg_surface != nil do xdg.surface_destroy(w.xdg_surface)
 	if w.layer_surface != nil do wlr.layer_surface_v1_destroy(w.layer_surface)
 	if w.viewport != nil do wp.viewport_destroy(w.viewport)
 	if w.frac != nil do wpfs.fractional_scale_v1_destroy(w.frac)
 	wl.surface_destroy(w.surface)
-	w.popup, w.xdg_surface, w.layer_surface, w.viewport, w.frac, w.surface = nil, nil, nil, nil, nil, nil
+	w.popup, w.xdg_surface, w.layer_surface, w.viewport, w.frac, w.surface, w.inhibitor = nil, nil, nil, nil, nil, nil, nil
 	for &b in w.buffers do buffer_destroy(&b)
 }
 
 window_redraw :: proc(w: ^Window) {
 	if w != nil do w.dirty = true
+}
+
+// Keeps the screen from blanking/locking while w is visible (idle-inhibit).
+// Returns false if the compositor doesn't support it.
+window_set_idle_inhibit :: proc(w: ^Window, on: bool) -> bool {
+	if w == nil || w.dead || S.idle_mgr == nil do return false
+	if on && w.inhibitor == nil {
+		w.inhibitor = zwpii.idle_inhibit_manager_v1_create_inhibitor(S.idle_mgr, w.surface)
+		wl.surface_commit(w.surface)
+	} else if !on && w.inhibitor != nil {
+		zwpii.idle_inhibitor_v1_destroy(w.inhibitor)
+		w.inhibitor = nil
+		wl.surface_commit(w.surface)
+	}
+	return true
+}
+
+idle_inhibit_supported :: proc() -> bool {return S.idle_mgr != nil}
+
+// Opens a menu the way ashell does: an overlay over the whole output with a
+// dimmed backdrop. Draw the panel with menu_panel; a click outside it, or
+// Esc, closes the menu.
+menu_open :: proc(output: ^Output, desc: Window_Desc, backdrop: u8 = 64) -> ^Window {
+	d := desc
+	d.output = output
+	d.layer = .Overlay
+	d.anchor = {.Top, .Bottom, .Left, .Right}
+	d.exclusive_zone = -1
+	d.width, d.height = 0, 0
+	if d.keyboard == .None do d.keyboard = .On_Demand
+	d.background = {0, 0, 0, backdrop}
+	d.corner_radius = 0
+	w := window_open(d)
+	w.menu = true
+	return w
+}
+
+// Places a menu's panel: `width` wide, `height` tall, horizontally centred
+// on `x` (clamped to the screen), `y` from the top. Draws its background and
+// remembers it for outside clicks. Returns the panel rect.
+menu_panel :: proc(w: ^Window, ctx: ^mu.Context, x, y, width, height: i32, color: mu.Color, radius: f32 = 12) -> mu.Rect {
+	margin :: 8
+	px := clamp(x - width / 2, margin, max(w.size[0] - width - margin, margin))
+	r := mu.Rect{px, y, width, height}
+	w.panel = r
+	set_radius(ctx, radius)
+	mu.draw_rect(ctx, r, color)
+	set_radius(ctx, -1)
+	return r
 }
 
 // ---------------------------------------------------------------------------
@@ -335,9 +393,16 @@ window_draw :: proc(w: ^Window) -> bool {
 	S.cur_scale120 = w.scale120
 
 	had_input := len(w.events) > 0
+	t0 := time.tick_now()
 	ui_frame(w)
 	if w.dead do return true // draw callback closed it
+	t1 := time.tick_now()
 	render(w, b)
+	if profile.on {
+		profile.frames += 1
+		profile.ui += time.tick_diff(t0, t1)
+		profile.render += time.tick_diff(t1, time.tick_now())
+	}
 
 	if w.viewport != nil {
 		wp.viewport_set_destination(w.viewport, lw, lh)
@@ -370,6 +435,8 @@ ui_frame :: proc(w: ^Window) {
 	}
 	clear(&w.events)
 
+	pressed_outside := w.menu && ctx.mouse_pressed_bits != {} && w.panel.w > 0 && !rect_has(w.panel, ctx.mouse_pos)
+
 	mu.begin(ctx)
 	opts := mu.Options{.NO_TITLE, .NO_RESIZE, .NO_SCROLL, .NO_CLOSE, .NO_FRAME}
 	// keep the root filling the window when it is resized
@@ -379,6 +446,12 @@ ui_frame :: proc(w: ^Window) {
 		mu.end_window(ctx)
 	}
 	mu.end(ctx)
+	if pressed_outside do window_close(w)
+}
+
+@(private)
+rect_has :: proc(r: mu.Rect, p: mu.Vec2) -> bool {
+	return p.x >= r.x && p.y >= r.y && p.x < r.x + r.w && p.y < r.y + r.h
 }
 
 // ---------------------------------------------------------------------------
@@ -441,4 +514,25 @@ buffer_get :: proc(win: ^Window, w, h: i32) -> ^Buffer {
 		return &b
 	}
 	return nil
+}
+
+// SHELL_PROFILE=1: every 10 s, print how many frames were drawn and the time
+// spent in the draw callbacks (ui) and in rendering.
+@(private)
+profile: struct {
+	on:         bool,
+	frames:     int,
+	ui, render: time.Duration,
+}
+
+@(private)
+profile_start :: proc() {
+	if os.get_env("SHELL_PROFILE", context.temp_allocator) == "" do return
+	profile.on = true
+	timer_start(10 * time.Second, proc(t: ^Timer) {
+		fmt.eprintfln("shell: %d frames in 10 s, ui %.1f ms, render %.1f ms (%.2f ms/frame)",
+			profile.frames, time.duration_milliseconds(profile.ui), time.duration_milliseconds(profile.render),
+			time.duration_milliseconds(profile.ui + profile.render) / f64(max(profile.frames, 1)))
+		profile.frames, profile.ui, profile.render = 0, 0, 0
+	})
 }

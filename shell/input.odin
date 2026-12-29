@@ -337,6 +337,10 @@ key_event :: proc(key: u32, pressed, repeat: bool) {
 		return
 	}
 	if w.dead do return
+	if w.menu && pressed && sym == xkb.KEY_Escape {
+		window_close(w)
+		return
+	}
 
 	mk, has_mk := sym_to_mu(sym, s.ctrl)
 	if has_mk {

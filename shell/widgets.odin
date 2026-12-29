@@ -96,3 +96,108 @@ row_remaining :: proc(rw: ^Row) -> mu.Rect {
 center :: proc(r: mu.Rect, w, h: i32) -> mu.Rect {
 	return {r.x + (r.w - w) / 2, r.y + (r.h - h) / 2, w, h}
 }
+
+// A horizontal slider: drag or scroll. value stays within lo..hi; scroll
+// moves it by step. Returns true when the user changed it this frame.
+slider :: proc(ctx: ^mu.Context, r: mu.Rect, value: ^f32, lo, hi: f32, id: string, track, fill: mu.Color, step: f32 = 0) -> bool {
+	uid := mu.get_id(ctx, id)
+	mu.update_control(ctx, uid, r, {})
+	old := value^
+	if ctx.focus_id == uid && .LEFT in ctx.mouse_down_bits && r.w > 0 {
+		t := clamp(f32(ctx.mouse_pos.x - r.x) / f32(r.w), 0, 1)
+		value^ = lo + t * (hi - lo)
+	}
+	if step > 0 && mu.mouse_over(ctx, r) && ctx.scroll_delta.y != 0 {
+		value^ += -step if ctx.scroll_delta.y > 0 else step
+	}
+	value^ = clamp(value^, lo, hi)
+
+	h := min(r.h, 8)
+	tr := mu.Rect{r.x, r.y + (r.h - h) / 2, r.w, h}
+	set_radius(ctx, f32(h) / 2)
+	mu.draw_rect(ctx, tr, track)
+	t := (value^ - lo) / (hi - lo) if hi > lo else 0
+	fw := max(i32(f32(r.w) * t), h)
+	mu.draw_rect(ctx, {tr.x, tr.y, fw, h}, fill)
+	// knob
+	k := min(r.h, 16)
+	set_radius(ctx, f32(k) / 2)
+	mu.draw_rect(ctx, {tr.x + fw - k / 2 - h / 2, r.y + (r.h - k) / 2, k, k}, fill)
+	set_radius(ctx, -1)
+	return value^ != old
+}
+
+// A filled bar (battery, disk, ...): t in 0..1.
+progress :: proc(ctx: ^mu.Context, r: mu.Rect, t: f32, track, fill: mu.Color) {
+	set_radius(ctx, f32(r.h) / 2)
+	mu.draw_rect(ctx, r, track)
+	if t > 0 do mu.draw_rect(ctx, {r.x, r.y, max(i32(f32(r.w) * clamp(t, 0, 1)), r.h), r.h}, fill)
+	set_radius(ctx, -1)
+}
+
+Ellipsis :: enum {End, Middle}
+
+// Shortens s with "…" so it fits in max_w logical px.
+fit_text :: proc(s: string, max_w: i32, font: mu.Font = nil, where_ := Ellipsis.End) -> string {
+	if max_w <= 0 do return ""
+	if text_width(s, font) <= max_w do return s
+	runes := utf8_runes(s)
+	lo, hi := 0, len(runes)
+	best := "…"
+	for lo <= hi {
+		n := (lo + hi) / 2
+		cand: string
+		switch where_ {
+		case .End:
+			cand = join_runes(runes[:n], "…", nil)
+		case .Middle:
+			head := (n + 1) / 2
+			cand = join_runes(runes[:head], "…", runes[len(runes) - (n - head):])
+		}
+		if text_width(cand, font) <= max_w {
+			best = cand
+			lo = n + 1
+		} else {
+			hi = n - 1
+		}
+	}
+	return best
+}
+
+@(private)
+utf8_runes :: proc(s: string) -> []rune {
+	out := make([dynamic]rune, 0, len(s), context.temp_allocator)
+	for r in s do append(&out, r)
+	return out[:]
+}
+
+@(private)
+join_runes :: proc(a: []rune, mid: string, b: []rune) -> string {
+	buf := make([dynamic]u8, context.temp_allocator)
+	for r in a {
+		bytes, n := utf8_encode(r)
+		append(&buf, ..bytes[:n])
+	}
+	append(&buf, mid)
+	for r in b {
+		bytes, n := utf8_encode(r)
+		append(&buf, ..bytes[:n])
+	}
+	return string(buf[:])
+}
+
+@(private)
+utf8_encode :: proc(r: rune) -> ([4]u8, int) {
+	b: [4]u8
+	c := u32(r)
+	switch {
+	case c < 0x80:
+		b[0] = u8(c); return b, 1
+	case c < 0x800:
+		b[0] = u8(0xc0 | c >> 6); b[1] = u8(0x80 | c & 0x3f); return b, 2
+	case c < 0x10000:
+		b[0] = u8(0xe0 | c >> 12); b[1] = u8(0x80 | (c >> 6) & 0x3f); b[2] = u8(0x80 | c & 0x3f); return b, 3
+	}
+	b[0] = u8(0xf0 | c >> 18); b[1] = u8(0x80 | (c >> 12) & 0x3f); b[2] = u8(0x80 | (c >> 6) & 0x3f); b[3] = u8(0x80 | c & 0x3f)
+	return b, 4
+}

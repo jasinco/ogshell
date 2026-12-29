@@ -36,6 +36,7 @@ Frame :: struct {
 	dst:   ^px.Image, // pixman view of the same buffer, for text
 	root:  tvg.Paint, // current layer's ThorVG scene (nil = no shapes yet)
 	clip:  mu.Rect,   // for text; microui already clips rects itself
+	radius: f32,      // corner radius for rects (set_radius)
 	texts: [dynamic]Text_Item,
 }
 
@@ -168,7 +169,7 @@ draw_text_item :: proc(f: ^Frame, t: Text_Item) {
 render :: proc(w: ^Window, b: ^Buffer) {
 	tvg.swcanvas_set_target(S.canvas, raw_data(b.pixels), u32(b.w), u32(b.w), u32(b.h), .ARGB8888)
 
-	f := Frame{win = w, buf = b, scale = w.scale, first = true, clip = UNCLIPPED}
+	f := Frame{win = w, buf = b, scale = w.scale, first = true, clip = UNCLIPPED, radius = w.widget_radius}
 	f.texts = make([dynamic]Text_Item, context.temp_allocator)
 	f.dst = px.image_create_bits_no_clear(.a8r8g8b8, b.w, b.h, raw_data(b.pixels), b.w * 4)
 	defer px.image_unref(f.dst)
@@ -191,18 +192,28 @@ render :: proc(w: ^Window, b: ^Buffer) {
 			// layer boundary: draw this layer before the next container starts
 			if f.root != nil || len(f.texts) > 0 do flush_layer(&f)
 			f.clip = UNCLIPPED
+			f.radius = w.widget_radius
 			next = cast(^mu.Command)c.dst
 		case ^mu.Command_Clip:
 			f.clip = c.rect
 		case ^mu.Command_Rect:
 			if c.color.a != 0 {
 				r := c.rect
-				tvg.scene_add(layer_root(&f), rect_shape(f32(r.x), f32(r.y), f32(r.w), f32(r.h), w.widget_radius, c.color))
+				tvg.scene_add(layer_root(&f), rect_shape(f32(r.x), f32(r.y), f32(r.w), f32(r.h), f.radius, c.color))
 			}
 		case ^mu.Command_Text:
 			append(&f.texts, Text_Item{str = c.str, font = c.font, pos = c.pos, color = c.color, clip = f.clip})
 		case ^mu.Command_Icon:
-			if c.color.a != 0 do tvg.scene_add(layer_root(&f), icon_shape(c.id, c.rect, c.color))
+			id := u32(c.id)
+			switch {
+			case id >= IMAGE_BASE:
+				if p := image_paint(id, c.rect); p != nil do tvg.scene_add(layer_root(&f), p)
+			case id >= RADIUS_BASE:
+				r := f32(id - RADIUS_BASE) / 4 - 1
+				f.radius = w.widget_radius if r < 0 else r
+			case c.color.a != 0:
+				tvg.scene_add(layer_root(&f), icon_shape(c.id, c.rect, c.color))
+			}
 		}
 		cmd = next
 	}

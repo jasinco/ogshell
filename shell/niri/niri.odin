@@ -45,6 +45,7 @@ State :: struct {
 	keyboard_layouts: [dynamic]string,
 	current_layout:   int,
 	overview_open:    bool,
+	casts:            int, // active screencasts (privacy indicator)
 }
 
 state: State
@@ -90,6 +91,7 @@ stop :: proc() {
 	delete(state.workspaces)
 	delete(state.windows)
 	state = {}
+	conn = {}
 }
 
 // ---------------------------------------------------------------------------
@@ -163,6 +165,12 @@ focus_window :: proc(id: u64) {
 	action(fmt.tprintf(`{{"FocusWindow":{{"id":%d}}}}`, id))
 }
 toggle_overview :: proc() {action(`{"ToggleOverview":{}}`)}
+switch_layout_next :: proc() {action(`{"SwitchLayout":{"layout":"Next"}}`)}
+switch_layout_prev :: proc() {action(`{"SwitchLayout":{"layout":"Prev"}}`)}
+// By position on the focused output (1-based), e.g. for empty workspace slots.
+focus_workspace_index :: proc(idx: int) {
+	action(fmt.tprintf(`{{"FocusWorkspace":{{"reference":{{"Index":%d}}}}}}`, idx))
+}
 spawn :: proc(argv: ..string) {
 	b := strings.builder_make(context.temp_allocator)
 	strings.write_string(&b, `{"Spawn":{"command":[`)
@@ -297,7 +305,19 @@ handle :: proc(kind: string, b: json.Object) -> bool {
 	case "OverviewOpenedOrClosed":
 		state.overview_open = bool_of(b["is_open"])
 
+	case "CastsChanged":
+		state.casts = len(arr(b["casts"]))
+
 	case:
+		// other cast events: ask for the current list
+		if strings.has_prefix(kind, "Cast") {
+			shell.run_capture({"niri", "msg", "--json", "casts"}, proc(out: string, code: int, user: rawptr) {
+				v, err := json.parse_string(out, .JSON, true, context.temp_allocator)
+				if err != nil do return
+				state.casts = len(arr(v))
+				conn.changed()
+			})
+		}
 		return false
 	}
 	return true

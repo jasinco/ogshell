@@ -103,9 +103,52 @@ process_run :: proc(argv: []string, on_line: proc(p: ^Process, line: string) = n
 		return nil
 	}
 	p.handle, p.pid = h, h.pid
+	append(&S.processes, p)
 	p.pid_watch = watch_fd(linux.Fd(h.handle), process_exited, p)
 	if p.out != nil do p.out_watch = watch_fd(linux.Fd(os.fd(p.out)), process_readable, p)
 	return p
+}
+
+// Runs argv and hands its whole stdout to cb when it exits.
+run_capture :: proc(argv: []string, cb: proc(out: string, code: int, user: rawptr), user: rawptr = nil) -> ^Process {
+	Capture :: struct {
+		buf:  [dynamic]u8,
+		cb:   proc(out: string, code: int, user: rawptr),
+		user: rawptr,
+	}
+	cap := new(Capture)
+	cap^ = {cb = cb, user = user}
+	p := process_run(argv, proc(p: ^Process, line: string) {
+		cap := cast(^Capture)p.user
+		append(&cap.buf, line)
+		append(&cap.buf, '\n')
+	}, proc(p: ^Process, code: int) {
+		cap := cast(^Capture)p.user
+		cap.cb(string(cap.buf[:]), code, cap.user)
+		delete(cap.buf)
+		free(cap)
+	}, cap)
+	if p == nil {
+		cb("", -1, user)
+		free(cap)
+	}
+	return p
+}
+
+// Calls cb once after delay. Use it to debounce bursts of events.
+later :: proc(delay: time.Duration, cb: proc(user: rawptr), user: rawptr = nil) {
+	Later :: struct {
+		cb:   proc(user: rawptr),
+		user: rawptr,
+	}
+	l := new(Later)
+	l^ = {cb, user}
+	timer_start(delay, proc(t: ^Timer) {
+		l := cast(^Later)t.user
+		timer_stop(t)
+		l.cb(l.user)
+		free(l)
+	}, l, repeat = false)
 }
 
 // Starts a program and forgets about it (it is reaped when it exits).
@@ -119,7 +162,15 @@ exec_shell :: proc(cmdline: string) {
 }
 
 process_kill :: proc(p: ^Process) {
-	if p != nil && !p.exited do _ = os.process_kill(p.handle)
+	if p != nil && !p.exited do linux.kill(linux.Pid(p.pid), .SIGTERM) // not yet reaped, so the pid is still its
+}
+
+// At exit: stop the helpers whose output we were reading (`pactl subscribe`,
+// custom modules); they would run on forever. Programs merely started with
+// exec() are the user's and stay.
+@(private)
+processes_stop :: proc() {
+	for p in S.processes do if p.on_line != nil do process_kill(p)
 }
 
 @(private)
@@ -162,6 +213,10 @@ process_exited :: proc(w: ^Watch, rev: linux.Fd_Poll_Events) {
 @(private)
 process_finish :: proc(p: ^Process) {
 	if !p.exited || p.out != nil do return
+	for q, i in S.processes do if q == p {
+		unordered_remove(&S.processes, i)
+		break
+	}
 	if p.on_exit != nil do p.on_exit(p, p.code)
 	delete(p.buf)
 	free(p)
@@ -192,11 +247,12 @@ unix_connect :: proc(path: string) -> (linux.Fd, bool) {
 	return fd, true
 }
 
-// Writes all of s (blocking).
+// Writes all of s to a socket (blocking). A closed peer is an error, not a
+// SIGPIPE that would kill us.
 write_all :: proc(fd: linux.Fd, s: string) -> bool {
 	b := transmute([]u8)s
 	for len(b) > 0 {
-		n, err := linux.write(fd, b)
+		n, err := linux.send(fd, b, {.NOSIGNAL})
 		if err == .EINTR do continue
 		if err != nil || n <= 0 do return false
 		b = b[n:]

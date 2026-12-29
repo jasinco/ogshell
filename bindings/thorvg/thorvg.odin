@@ -104,6 +104,17 @@ foreign lib {
 	shape_set_stroke_cap :: proc(paint: Paint, cap: Stroke_Cap) -> Result ---
 	shape_set_stroke_join :: proc(paint: Paint, join: Stroke_Join) -> Result ---
 
+	paint_duplicate :: proc(paint: Paint) -> Paint ---
+	paint_unref :: proc(paint: Paint, free: bool) -> u16 ---
+
+	picture_new :: proc() -> Paint ---
+	picture_load :: proc(picture: Paint, path: cstring) -> Result ---
+	// data: w*h pixels; copy = true makes ThorVG keep its own copy
+	picture_load_raw :: proc(picture: Paint, data: [^]u32, w, h: u32, cs: Colorspace, copy: bool) -> Result ---
+	picture_load_data :: proc(picture: Paint, data: [^]u8, size: u32, mimetype: cstring, rpath: cstring, copy: bool) -> Result ---
+	picture_set_size :: proc(picture: Paint, w, h: f32) -> Result ---
+	picture_get_size :: proc(picture: Paint, w, h: ^f32) -> Result ---
+
 	scene_new :: proc() -> Paint ---
 	scene_add :: proc(scene: Paint, paint: Paint) -> Result ---
 

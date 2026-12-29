@@ -9,12 +9,13 @@ cd "$(dirname "$0")"
 
 if [ ! -f build/thorvg/src/libthorvg-1.a ]; then
 	git submodule update --init deps/thorvg deps/odin-wayland
-	# CPU engine + C API only: no loaders (text is fcft's job), no threads/OpenMP.
+	# CPU engine + C API only: svg + png loaders (icons; text is fcft's job),
+	# no threads/OpenMP.
 	# partial=false: with partial rendering, draw(clear=false) still clears the
 	# bounding box of every new shape, which breaks drawing in several passes.
 	meson setup build/thorvg deps/thorvg --buildtype=release \
 		-Ddefault_library=static -Dstatic=true \
-		-Dengines=cpu -Dloaders= -Dsavers= -Dbindings=capi \
+		-Dengines=cpu -Dloaders=svg,png -Dsavers= -Dbindings=capi \
 		-Dthreads=false -Dextra= -Dtests=false -Db_pie=true -Dpartial=false
 	ninja -C build/thorvg
 fi
