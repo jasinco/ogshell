@@ -34,6 +34,9 @@ KEY_Right     :: Keysym(0xff53)
 KEY_Down      :: Keysym(0xff54)
 KEY_End       :: Keysym(0xff57)
 KEY_KP_Enter  :: Keysym(0xff8d)
+KEY_Page_Up   :: Keysym(0xff55)
+KEY_Page_Down :: Keysym(0xff56)
+KEY_ISO_Left_Tab :: Keysym(0xfe20) // Shift+Tab
 
 @(default_calling_convention = "c", link_prefix = "xkb_")
 foreign lib {

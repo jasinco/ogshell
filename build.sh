@@ -1,5 +1,5 @@
 #!/bin/sh
-# Build ogbar. Builds the vendored ThorVG static library first if needed.
+# Build ogbar and oglaunch. Builds the vendored ThorVG static library first if needed.
 # Needs fcft + pixman installed (pacman -S fcft).
 #   ./build.sh          release build
 #   ./build.sh debug    debug build
@@ -21,7 +21,7 @@ if [ ! -f build/thorvg/src/libthorvg-1.a ]; then
 fi
 
 case "${1:-build}" in
-	debug) odin build . -out:ogbar -debug ;;
+	debug) odin build . -out:ogbar -debug; odin build cmd/oglaunch -out:oglaunch -debug ;;
 	run)   odin build . -out:ogbar -o:speed && exec ./ogbar ;;
-	*)     odin build . -out:ogbar -o:speed ;;
+	*)     odin build . -out:ogbar -o:speed; odin build cmd/oglaunch -out:oglaunch -o:speed ;;
 esac

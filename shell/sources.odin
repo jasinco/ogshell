@@ -78,12 +78,12 @@ Process :: struct {
 
 // Runs argv[0] (looked up in PATH) and streams its stdout line by line.
 // Pass nil for on_line to ignore the output. The Process is freed after
-// on_exit returns.
-process_run :: proc(argv: []string, on_line: proc(p: ^Process, line: string) = nil, on_exit: proc(p: ^Process, code: int) = nil, user: rawptr = nil) -> ^Process {
+// on_exit returns. dir: working directory ("" = ours).
+process_run :: proc(argv: []string, on_line: proc(p: ^Process, line: string) = nil, on_exit: proc(p: ^Process, code: int) = nil, user: rawptr = nil, dir := "") -> ^Process {
 	p := new(Process)
 	p^ = {on_line = on_line, on_exit = on_exit, user = user}
 
-	desc := os.Process_Desc{command = argv}
+	desc := os.Process_Desc{command = argv, working_dir = dir}
 	wr: ^os.File
 	if on_line != nil {
 		r, w, err := os.pipe()
@@ -110,7 +110,7 @@ process_run :: proc(argv: []string, on_line: proc(p: ^Process, line: string) = n
 }
 
 // Runs argv and hands its whole stdout to cb when it exits.
-run_capture :: proc(argv: []string, cb: proc(out: string, code: int, user: rawptr), user: rawptr = nil) -> ^Process {
+run_capture :: proc(argv: []string, cb: proc(out: string, code: int, user: rawptr), user: rawptr = nil, dir := "") -> ^Process {
 	Capture :: struct {
 		buf:  [dynamic]u8,
 		cb:   proc(out: string, code: int, user: rawptr),
@@ -127,7 +127,7 @@ run_capture :: proc(argv: []string, cb: proc(out: string, code: int, user: rawpt
 		cap.cb(string(cap.buf[:]), code, cap.user)
 		delete(cap.buf)
 		free(cap)
-	}, cap)
+	}, cap, dir)
 	if p == nil {
 		cb("", -1, user)
 		free(cap)

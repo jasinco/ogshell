@@ -6,6 +6,7 @@ import "core:os"
 import "core:time"
 import "core:strings"
 import "core:sys/linux"
+import textedit "core:text/edit"
 
 import mu "vendor:microui"
 
@@ -198,6 +199,20 @@ window_redraw :: proc(w: ^Window) {
 	if w != nil do w.dirty = true
 }
 
+// Runs the draw callback now for input that is still queued (nothing is
+// rendered yet). A `key` hook sees a key before earlier typing has reached the
+// widgets; call this first if the key acts on what was typed. Returns false
+// if the window closed.
+window_flush_input :: proc(w: ^Window) -> bool {
+	if w.dead do return false
+	if w.configured && len(w.events) > 0 {
+		S.cur_scale120 = w.scale120
+		ui_frame(w)
+		w.dirty = true
+	}
+	return !w.dead
+}
+
 // Keeps the screen from blanking/locking while w is visible (idle-inhibit).
 // Returns false if the compositor doesn't support it.
 window_set_idle_inhibit :: proc(w: ^Window, on: bool) -> bool {
@@ -257,6 +272,8 @@ window_new :: proc(desc: Window_Desc) -> ^Window {
 	w.desc = desc
 	w.ui = new(mu.Context)
 	mu_ctx_init(w.ui)
+	// microui leaves this to us; typing in a text box records undo states
+	textedit.init(&w.ui.textbox_state, context.allocator, context.allocator)
 	w.surface = wl.compositor_create_surface(S.compositor)
 
 	w.scale120 = 120
@@ -275,6 +292,7 @@ window_new :: proc(desc: Window_Desc) -> ^Window {
 window_free :: proc(w: ^Window) {
 	delete(w.popups)
 	delete(w.events)
+	textedit.destroy(&w.ui.textbox_state)
 	free(w.ui)
 	free(w)
 }

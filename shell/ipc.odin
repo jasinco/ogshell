@@ -30,15 +30,15 @@ Ipc_Conn :: struct {
 }
 
 @(private)
-ipc_socket_path :: proc(allocator := context.allocator) -> string {
+ipc_socket_path :: proc(app_id: string, allocator := context.allocator) -> string {
 	dir := os.get_env("XDG_RUNTIME_DIR", context.temp_allocator)
 	if dir == "" do dir = "/tmp"
-	return fmt.aprintf("%s/%s.sock", dir, S.cfg.app_id, allocator = allocator)
+	return fmt.aprintf("%s/%s.sock", dir, app_id, allocator = allocator)
 }
 
 @(private)
 ipc_listen :: proc() -> bool {
-	path := ipc_socket_path()
+	path := ipc_socket_path(S.cfg.app_id)
 	if fd, ok := unix_connect(path); ok {
 		linux.close(fd)
 		fmt.eprintfln("shell: %s is already running (%s)", S.cfg.app_id, path)
@@ -124,29 +124,34 @@ ipc_handle :: proc(args: []string) -> string {
 	return S.cfg.ipc(args)
 }
 
-// `<app> msg args...`: send, print the reply.
-@(private)
-ipc_client :: proc(args: []string) -> int {
-	path := ipc_socket_path(context.temp_allocator)
-	fd, ok := unix_connect(path)
-	if !ok {
-		fmt.eprintfln("%s is not running (no %s)", S.cfg.app_id, path)
-		return 1
-	}
+// Sends a request to a running shell (any app_id) and waits for its reply,
+// which is temp-allocated. running = false: nobody is listening.
+ipc_call :: proc(app_id: string, args: []string) -> (reply: string, running: bool) {
+	fd, ok := unix_connect(ipc_socket_path(app_id, context.temp_allocator))
+	if !ok do return "", false
 	defer linux.close(fd)
 	req := strings.concatenate({strings.join(args, "\t", context.temp_allocator), "\n"}, context.temp_allocator)
-	if !write_all(fd, req) do return 1
+	if !write_all(fd, req) do return "error: could not send the request", true
 
-	reply: [dynamic]u8
-	defer delete(reply)
+	buf := make([dynamic]u8, context.temp_allocator)
 	chunk: [4096]u8
 	for {
 		n, err := linux.read(fd, chunk[:])
 		if err == .EINTR do continue
 		if err != nil || n <= 0 do break
-		append(&reply, ..chunk[:n])
+		append(&buf, ..chunk[:n])
 	}
-	s := string(reply[:])
+	return string(buf[:]), true
+}
+
+// `<app> msg args...`: send, print the reply.
+@(private)
+ipc_client :: proc(args: []string) -> int {
+	s, ok := ipc_call(S.cfg.app_id, args)
+	if !ok {
+		fmt.eprintfln("%s is not running (no %s)", S.cfg.app_id, ipc_socket_path(S.cfg.app_id, context.temp_allocator))
+		return 1
+	}
 	fmt.print(s)
 	return 1 if strings.has_prefix(s, "error") else 0
 }

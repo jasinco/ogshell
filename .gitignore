@@ -1,4 +1,5 @@
-ogbar
-ogbar-*
+/ogbar
+/ogbar-*
+/oglaunch
 *.o
 build/

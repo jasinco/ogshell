@@ -1,0 +1,81 @@
+package launcher
+
+// odin test launcher
+
+import "core:mem/virtual"
+import "core:slice"
+import "core:testing"
+
+@(test)
+matching :: proc(t: ^testing.T) {
+	score :: proc(title: string, terms: ..string) -> int {
+		s, _ := match(title, "web browser internet", terms)
+		return s
+	}
+	testing.expect(t, score("firefox", "fire") > score("open firefox", "fire"))
+	testing.expect(t, score("open firefox", "fire") > score("campfire", "fire"))
+	testing.expect(t, score("visual studio code", "vsc") > 0)
+	testing.expect(t, score("firefox", "brow") > 0, "keywords")
+	testing.expect(t, score("firefox", "ffx") > 0, "scattered letters")
+	testing.expect(t, score("firefox", "fire", "web") > 0, "several terms")
+	testing.expect(t, score("firefox", "fire", "zzz") == 0, "every term must match")
+	testing.expect(t, score("", "a") > 0 || score("", "q") == 0)
+	_, ok := match("anything", "", nil)
+	testing.expect(t, ok, "nothing typed matches all")
+}
+
+@(test)
+exec_lines :: proc(t: ^testing.T) {
+	check :: proc(t: ^testing.T, exec: string, want: ..string) {
+		it := Item{exec = exec, title = "My App", icon = "app", path = "/a.desktop"}
+		got := exec_argv(&it)
+		testing.expectf(t, slice.equal(got, want), "%q -> %q, want %q", exec, got, want)
+	}
+	check(t, "firefox %u", "firefox")
+	check(t, `sh -c "echo \"a b\" \$HOME" %F`, "sh", "-c", `echo "a b" $HOME`)
+	check(t, `app --name=%c 100%% ""`, "app", "--name=My App", "100%", "")
+	check(t, "app %i --x", "app", "--icon", "app", "--x")
+	check(t, "app %", "app", "%")
+	check(t, "")
+}
+
+@(test)
+desktop_files :: proc(t: ^testing.T) {
+	a: virtual.Arena
+	defer virtual.arena_destroy(&a)
+	al := virtual.arena_allocator(&a)
+	it, st := parse_desktop_text("[Desktop Entry]\nType=Application\nName=Files\nName[xx]=Nope\nExec=files %U\nKeywords=dir;\nTerminal=true\n[Desktop Action new]\nName=New Window\nExec=files --new\n", "/x", al)
+	testing.expect_value(t, st, Desktop_Status.Ok)
+	testing.expect_value(t, it.title, "Files")
+	testing.expect_value(t, it.exec, "files %U")
+	testing.expect(t, it.terminal)
+	for bad in ([]string{
+		"[Desktop Entry]\nType=Application\nName=A\nExec=a\nNoDisplay=true\n",
+		"[Desktop Entry]\nType=Link\nName=A\nURL=x\n",
+		"[Desktop Entry]\nType=Application\nName=A\nExec=a\nTryExec=/no/such/program\n",
+		"[Desktop Entry]\nType=Application\nName=A\nExec=a\nOnlyShowIn=NoSuchDesktop;\n",
+		"", "[", "=", "[Desktop Entry]\n[x]=\n",
+	}) {
+		_, s := parse_desktop_text(bad, "/x", al)
+		testing.expectf(t, s == .Hidden, "%q", bad)
+	}
+}
+
+@(test)
+list_output :: proc(t: ^testing.T) {
+	v := new(View)
+	defer view_free(v)
+	parse_list(v, "plain\n\ntitle\tsub\targ\t★\n{\"title\": \"J\", \"arg\": 5, \"exec\": \"true\"}\n{broken\nlast")
+	testing.expect_value(t, len(v.items), 4)
+	testing.expect_value(t, v.items[0].arg, "plain")
+	testing.expect_value(t, v.items[1].subtitle, "sub")
+	testing.expect_value(t, v.items[1].icon, "★")
+	testing.expect_value(t, v.items[2].arg, "5")
+	testing.expect(t, v.message != "", "the broken line is reported")
+}
+
+@(test)
+usage :: proc(t: ^testing.T) {
+	testing.expect(t, usage_value({5, 1000}, 1001) > usage_value({5, 1000}, 1000 + 90 * 86400))
+	testing.expect(t, usage_value({1000, 1000}, 1001) <= 101)
+}

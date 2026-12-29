@@ -7,7 +7,7 @@
 //   settings.odin  the settings panel (audio, network, bluetooth, power, ...)
 //   overlays.odin  OSD and notification toasts
 //   extras.odin    updates, custom modules, time formatting
-//   launcher.odin  `ogbar msg launcher`
+//   launcher/      `ogbar msg launcher [folder [query]]`
 //
 // IPC, like ashell's: ogbar msg toggle-visibility | volume-up | volume-down |
 // volume-toggle-mute | microphone-up | microphone-down |
@@ -27,6 +27,7 @@ import "core:time/timezone"
 
 import mu "vendor:microui"
 
+import "launcher"
 import "shell"
 import "shell/audio"
 import "shell/bluetooth"
@@ -66,8 +67,6 @@ App :: struct {
 	tray_block:  [dynamic]regex.Regular_Expression,
 	ws_scroll:   i32,
 	notif_ok:    bool, // we are the notification daemon
-
-	launcher:    ^shell.Window,
 }
 app: App
 
@@ -147,6 +146,16 @@ setup :: proc() {
 	app.big   = shell.font_create(fmt.tprintf("%s:weight=bold", base), config.font_size + 3)
 	app.huge  = shell.font_create(config.font, config.font_size * 2.2)
 	app.small = shell.font_create(config.font, config.font_size - 2)
+
+	launcher.init({
+		font      = config.font,
+		font_size = config.font_size + 1,
+		backdrop  = config.menu_backdrop,
+		theme     = launcher.Theme {
+			bg = with_alpha(theme.bg, config.menu_opacity), field = theme.neutral, selected = theme.strong,
+			text = theme.text, dim = theme.dim, accent = theme.primary, error = theme.danger,
+		},
+	})
 
 	for name in config.timezones {
 		tz, _ := timezone.region_load(name if name != "" else "local")
@@ -344,7 +353,9 @@ ipc :: proc(args: []string) -> string {
 			}
 		}
 	case "launcher":
-		toggle_launcher()
+		if !launcher.toggle(args[1] if len(args) > 1 else "", args[2] if len(args) > 2 else "") {
+			return fmt.tprintf("error: no launcher folder %q", args[1])
+		}
 	case "outputs":
 		b := strings.builder_make(context.temp_allocator)
 		for o in shell.outputs() do fmt.sbprintfln(&b, "%s\t%dx%d\t%s", o.name, o.width, o.height, o.description)

@@ -1,0 +1,6 @@
+#!/bin/sh
+# needs qalc (libqalculate)
+[ -n "$1" ] || exit 0
+result=$(timeout 3 qalc -t -- "$1" 2>/dev/null | tail -n 1)
+[ -n "$result" ] && printf '%s\tEnter copies it\t%s\n' "$result" "$result"
+exit 0

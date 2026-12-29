@@ -55,7 +55,7 @@ git clone --recursive <repo>
 ## Build & run
 
 ```sh
-./build.sh          # builds ThorVG on first run, then ogbar (release)
+./build.sh          # builds ThorVG on first run, then ogbar and oglaunch (release)
 ./build.sh debug    # debug build
 ./build.sh run      # build and run
 ```
@@ -121,7 +121,7 @@ To try every module at once: `odin build . -define:OGBAR_DEMO=true -out:ogbar-de
 | `brightness-up`, `brightness-down` | screen backlight, 5 % |
 | `toggle-airplane-mode`, `toggle-idle-inhibitor` | |
 | `menu settings\|sysinfo\|tempo\|media\|notifications\|updates [page]` | open a menu without clicking; for settings, `page` is `output`, `input`, `wifi`, `bluetooth`, `vpn` or `power` |
-| `launcher` | a small program launcher |
+| `launcher [folder [query]]` | the [launcher](#the-launcher) |
 | `outputs`, `ping`, `quit` | |
 
 Bind them in niri's config, for example:
@@ -138,6 +138,77 @@ binds {
 ```
 
 Run only one bar at a time in practice: ogbar and ashell side by side both reserve space, and only one of them can be the notification daemon or the tray watcher.
+
+## The launcher
+
+Finds installed apps and your own folders. It comes in two forms with the same
+features: `ogbar msg launcher`, and `oglaunch`, a program of its own that works
+next to any bar (or none).
+
+```sh
+oglaunch                 # open it; run again to close it
+oglaunch power           # open straight into a folder
+oglaunch calc "2+2"      # ... with something typed already
+oglaunch --daemon        # optional: stay in the background
+oglaunch msg quit        # stop that
+```
+
+```kdl
+// niri
+Mod+D { spawn "/path/to/oglaunch"; }
+```
+
+| Key | |
+|---|---|
+| Enter | run or open |
+| Tab | open a folder, otherwise next item |
+| Up/Down, Ctrl+P/N, Ctrl+K/J, Page Up/Down | move |
+| Esc | back, then close |
+| Backspace with nothing typed | back |
+
+What you use often moves up. If nothing else fits, the typed text can be run as
+a command. Usage counts are kept in `~/.local/state/oglaunch/history`.
+
+### Registering a folder
+
+Put a folder, or a symlink to one, in `~/.config/oglaunch/`. That's all: it is
+read each time the launcher opens. Scripts in it run, `.desktop` files launch,
+subfolders open, and other files open with `xdg-open`.
+
+```sh
+mkdir -p ~/.config/oglaunch
+ln -s ~/scripts ~/.config/oglaunch/scripts
+cp -r examples/oglaunch/calc ~/.config/oglaunch/
+```
+
+To decide yourself what a folder shows and does, add any of these:
+
+- **`list`** (executable): prints the items, one per line, as `title`, as
+  `title<TAB>subtitle<TAB>arg<TAB>icon`, or as JSON with the keys `title`,
+  `subtitle`, `arg`, `icon` and `exec`.
+- **`run`** (executable): called with the chosen item's `arg` (its title if it
+  has none) and the typed text. Without `run`, the item's `exec` is run.
+- **`folder.json`**:
+
+| Key | |
+|---|---|
+| `name`, `description`, `icon` | how it looks; `icon` is a theme name, a path or a character |
+| `keywords` | more words to find it by |
+| `prefix` | typing this at the top level opens the folder, like `=` |
+| `live` | `list` gets the typed text as `$1` and runs again as you type |
+| `stay` | stay open after running an item, and refresh the list |
+| `terminal` | run its scripts in a terminal |
+
+Scripts run with the folder as their working directory. Opening a folder runs
+its `list`, so only register folders you trust.
+
+`examples/oglaunch/` has a calculator (`=`, needs `qalc` and `wl-copy`), web
+search (`?`), niri windows, a power menu and a plain folder of scripts.
+
+`OGLAUNCH_DIR` points it at another folder than `~/.config/oglaunch`. Terminal
+programs use `$TERMINAL`, or the first known terminal that is installed.
+
+Tests: `odin test launcher`.
 
 ## Writing a shell with `shell/`
 
@@ -208,7 +279,9 @@ menus.odin                                 the menus
 settings.odin                              the settings panel
 overlays.odin                              OSD and toasts
 extras.odin                                updates, custom modules, strftime
-launcher.odin                              the launcher
+launcher/                                  the launcher: apps, user folders, matching
+cmd/oglaunch/                              the launcher as its own program
+examples/oglaunch/                         example launcher folders
 shell/                                     the toolkit (package shell)
   shell.odin                               Config, run, event loop, registry, fd watches
   output.odin                              wl_output tracking
@@ -428,12 +501,14 @@ odin build . -debug -define:OGBAR_TRACK=true -out:ogbar-track
 odin build . -debug -sanitize:address -out:ogbar-asan
 ```
 
-Run it, open and close things (`ogbar msg menu ...`), then `ogbar msg quit`. The live total should level off; about 4,000 of the allocations are the launcher's program list.
+Run it, open and close things (`ogbar msg menu ...`), then `ogbar msg quit`. The live total should level off.
 
 The ashell-style bar runs more services (D-Bus on two buses, NetworkManager, UPower, BlueZ, the tray with its icons, a `pactl subscribe` child process) and links ThorVG's SVG and PNG loaders. After opening every menu, 120 more open/close cycles added 32 kB and then stayed flat.
 
 ## Known limitations / TODO
 
+- The launcher has no input method support, so CJK text can be shown but not typed.
+- The launcher shows at most 5000 items per folder.
 - Text color alpha is applied to normal glyphs but not to color emoji.
 - Layers are only as fine as microui's root containers. Two overlapping widgets inside the *same* container would still draw text above both shapes; microui never does that by itself.
 - Rects partly cut by a clip rect lose the rounding on the cut side (microui clips them to plain rects before the toolkit sees them).
