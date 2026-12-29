@@ -30,6 +30,7 @@ import "core:fmt"
 import "core:os"
 import "core:sys/linux"
 import "core:sys/posix"
+import "core:time"
 
 import mu "vendor:microui"
 
@@ -78,6 +79,7 @@ Shell :: struct {
 	cfg:          Config,
 	ctx:          runtime.Context,
 	running:      bool,
+	trim_pending: bool, // see trim_later
 
 	display:      ^wl.display,
 	registry:     ^wl.registry,
@@ -398,6 +400,7 @@ reap :: proc() {
 		if !w.dead || w.exiting do continue
 		ordered_remove(&S.windows, i)
 		window_free(w)
+		if S.running do trim_later()
 	}
 	for i := len(S.watches) - 1; i >= 0; i -= 1 {
 		w := S.watches[i]
@@ -411,6 +414,31 @@ reap :: proc() {
 		ordered_remove(&S.outputs, i)
 		output_free(o)
 	}
+}
+
+foreign import libc "system:c"
+@(default_calling_convention = "c")
+foreign libc {
+	@(private) malloc_trim :: proc(pad: uint) -> i32 ---
+}
+
+// A window can need many megabytes for a moment (the launcher decodes icons),
+// and glibc keeps what is freed inside its heap. Give it back to the system,
+// once, shortly after windows closed.
+//
+// ThorVG keeps window-sized buffers, for drawing translucent images, until it
+// gets another target. A daemon with no window left would never set one, so
+// give it a dummy; render() sets the real one before it draws.
+@(private)
+trim_later :: proc() {
+	if S.trim_pending do return
+	S.trim_pending = true
+	later(time.Second, proc(_: rawptr) {
+		S.trim_pending = false
+		@(static) dummy: [1]u32
+		tvg.swcanvas_set_target(S.canvas, &dummy[0], 1, 1, 1, .ARGB8888)
+		malloc_trim(0)
+	})
 }
 
 @(private)

@@ -80,7 +80,7 @@ On first run, `build.sh` builds `build/thorvg/src/libthorvg-1.a` (~800 KB) from 
 - `partial=false`: no partial rendering. With it, `canvas_draw(clear = false)` still clears the bounding box of every new shape, which punched transparent holes at rounded corners when drawing in several passes.
 - `default_library=static`, `static=true`
 
-After that, plain `odin build cmd/ogbar -out:ogbar` works too. To rebuild ThorVG (after moving the submodule to another tag, after changing the options, or when meson complains that the build directory was made by another meson version), run `rm -rf build/thorvg` and then `./build.sh`.
+After that, plain `odin build cmd/ogbar -out:ogbar` works too (`build.sh` also makes Odin's scratch memory smaller, see [Memory](#memory)). To rebuild ThorVG (after moving the submodule to another tag, after changing the options, or when meson complains that the build directory was made by another meson version), run `rm -rf build/thorvg` and then `./build.sh`.
 
 fcft has no `pkg-config` entry that works on its own here: its `.pc` file requires `tllist`, a header-only library that isn't installed. The binding links `-lfcft -lpixman-1` directly, so this doesn't matter.
 
@@ -600,6 +600,8 @@ The ashell-style bar runs more services (D-Bus on two buses, NetworkManager, UPo
 - Only the first `wl_seat` is used. No touch or tablet input, no clipboard for microui's textbox (Ctrl+C/V stay inside the textbox).
 - Output changes after the first `done` (mode, scale) update the `Output` struct but don't call `output_added` again; windows follow scale changes through fractional-scale.
 - Compared with ashell: no tooltips (custom modules' `tooltip` is read but not shown), no Hyprland/Sway support (workspaces, title and layouts come from niri), no `KeyboardSubmap`, no scroll on menus with very long lists (lists are capped instead), no hover menus. The OSD only shows for IPC changes, as in ashell.
+The launcher needs 10 to 20 MB more while it is open, mostly to decode icons. A second after a window closes, the toolkit gives freed memory back to the system (`trim_later` in `shell/shell.odin`), and `build.sh` sets `-define:DEFAULT_TEMP_ALLOCATOR_BACKING_SIZE=262144`, because every page touched in Odin's default 4 MB scratch blocks stays resident. Fair share after five launcher searches at 1.5×, in a nested niri, without and with both: `ogbar` 15 → 10 MB, `minibar` 14 → 9 MB, `oglaunch --daemon` 19 → 7 MB. `oglock` keeps the default blocks, since Odin wipes the block it keeps but not the ones it frees.
+
 - Audio goes through `pactl` child processes instead of the native PulseAudio/PipeWire API, so each audio change starts a process (sliders are rate-limited to one change per 60 ms).
 - New Wi-Fi networks get a password only (WPA/WPA2/WPA3 personal); enterprise networks (802.1X, e.g. eduroam) need a saved connection made elsewhere, or a `wifi_more_cmd`.
 - Camera detection only sees processes of your own user.
