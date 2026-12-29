@@ -550,9 +550,10 @@ draw_notifications_menu :: proc(c: ^Col) {
 	}
 }
 
-// Text width inside a card of width w (icon and close button excluded).
+// Text width inside a card of width w (icon, close button and label's padding
+// excluded).
 card_text_w :: proc(n: ^notifd.Notification, w: i32) -> i32 {
-	return w - 8 - (40 if n.icon != 0 else 0) - 28
+	return w - 8 - (40 if n.icon != 0 else 0) - 28 - 6
 }
 
 // The actions that get a button: all but "default", which is a click on the card.
@@ -563,14 +564,14 @@ card_actions :: proc(n: ^notifd.Notification) -> []notifd.Action {
 }
 
 card_height :: proc(n: ^notifd.Notification, w: i32) -> i32 {
-	lines := len(wrap(n.body, card_text_w(n, w) - 4, 3))
+	lines := len(wrap(n.body, card_text_w(n, w), 3))
 	h := 24 + 20 * i32(lines) + (34 if len(card_actions(n)) > 0 else 0) + 8
 	return max(h, 48 if n.icon != 0 else 0)
 }
 
 // One notification. Returns true when it was dismissed (lists changed).
 notification_card :: proc(c: ^Col, n: ^notifd.Notification, prefix: string) -> bool {
-	body_lines := wrap(n.body, card_text_w(n, c.w) - 4, 3)
+	body_lines := wrap(n.body, card_text_w(n, c.w), 3)
 	h := card_height(n, c.w)
 	r := next(c, h)
 	bg := theme.neutral if n.urgency != .Critical else mu.Color{theme.danger.r / 3, theme.danger.g / 3, theme.danger.b / 3, 255}
@@ -581,8 +582,11 @@ notification_card :: proc(c: ^Col, n: ^notifd.Notification, prefix: string) -> b
 		x += 40
 	}
 	tw := r.x + r.w - x - 28
-	shell.label(c.ctx, {x, r.y + 4, tw, 20}, shell.fit_text(n.summary, tw, app.bold), theme.text, app.bold, opt = {})
-	shell.label(c.ctx, {x, r.y + 4, tw, 20}, ago(n.at), theme.dim, app.small, opt = {.ALIGN_RIGHT})
+	at := ago(n.at)
+	pad := c.ctx.style.padding // label's, on the side the text is aligned to
+	title_w := tw - shell.text_width(at, app.small) - pad * 2 // up to the time, with a gap
+	shell.label(c.ctx, {x, r.y + 4, title_w, 20}, shell.fit_text(n.summary, title_w - pad, app.bold), theme.text, app.bold, opt = {})
+	shell.label(c.ctx, {x, r.y + 4, tw, 20}, at, theme.dim, app.small, opt = {.ALIGN_RIGHT})
 	for l, i in body_lines {
 		shell.label(c.ctx, {x, r.y + 24 + i32(i) * 20, tw, 20}, l, theme.dim, opt = {})
 	}
