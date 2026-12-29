@@ -1,188 +1,378 @@
-// launcher — a small program launcher (runs programs from $PATH), for shells
-// written with ../shell. cmd/oglaunch is the same launcher as its own program.
+// launcher — an app launcher for shells written with ../shell.
 //
-//   launcher.init({})   // once, in setup
-//   launcher.toggle()   // from an IPC command or a key
+// It lists the installed applications, plus whatever folders the user has
+// registered. Registering a folder is creating (or symlinking) a subfolder
+// of ~/.config/oglaunch; what is inside decides what it does. See
+// folders.odin for the format.
+//
+//   launcher.init({})                 // once, in setup
+//   launcher.toggle()                 // from an IPC command or a key
+//   launcher.open("power")            // straight into a folder
+//   launcher.open("", "fire")         // with a query
+//
+//   launcher.odin   the window, keys and drawing
+//   items.odin      items, views (levels), searching, running an item
+//   folders.odin    user folders
+//   apps.odin       .desktop files
+//   match.odin      fuzzy matching and usage history
+//
+// Everything is loaded when it opens and freed when it closes, so it costs
+// no memory while closed and never shows stale entries.
 package launcher
 
 import "core:fmt"
+import "core:mem/virtual"
 import "core:os"
-import "core:slice"
 import "core:strings"
 
 import mu "vendor:microui"
 
 import xkb "../bindings/xkbcommon"
 import "../shell"
-import "../shell/niri"
 
 Theme :: struct {
-	bg, field, hover, selected: mu.Color,
-	text, dim: mu.Color,
-}
-
-DEFAULT_THEME :: Theme {
-	bg       = {0x14, 0x17, 0x1d, 0xff},
-	field    = {0x22, 0x26, 0x2d, 0xff},
-	hover    = {0x39, 0x3b, 0x44, 0xff},
-	selected = {0x4b, 0x4e, 0x57, 0xff},
-	text     = {0xc5, 0xc9, 0xc7, 0xff},
-	dim      = {0x8a, 0x8e, 0x8c, 0xff},
+	bg, field, selected: mu.Color,
+	text, dim, accent, error: mu.Color,
 }
 
 Options :: struct {
-	theme:  Maybe(Theme),
-	closed: proc(), // called after the launcher has closed
+	font:      string,   // fontconfig pattern; default: the shell's font is not known here, so "sans-serif"
+	font_size: f32,      // default 14
+	theme:     Maybe(Theme),
+	width:     i32,      // default 640
+	rows:      int,      // default 8
+	backdrop:  u8,       // 0..255 dim behind the launcher
+	dir:       string,   // default $OGLAUNCH_DIR, else $XDG_CONFIG_HOME/oglaunch
+	terminal:  []string, // command that runs a program in a terminal, e.g. {"kitty", "-e"}; default: found
+	closed:    proc(),
 }
 
-ROWS :: 8
+DEFAULT_THEME :: Theme {
+	bg       = {0x14, 0x17, 0x1d, 250},
+	field    = {0x22, 0x26, 0x2D, 255},
+	selected = {0x39, 0x3B, 0x44, 255},
+	text     = {0xC5, 0xC9, 0xC7, 255},
+	dim      = {0x8a, 0x8e, 0x8c, 255},
+	accent   = {0x7F, 0xB4, 0xCA, 255},
+	error    = {0xC3, 0x40, 0x43, 255},
+}
 
 @(private) opts: Options
 @(private) theme: Theme
+@(private) fonts: struct {normal, bold, small: mu.Font}
 
-@(private)
-st: struct {
-	win:       ^shell.Window, // nil while closed
-	query:     [256]u8,
-	query_len: int,
-	programs:  [dynamic]string, // executables in $PATH, sorted
-	selected:  int,
+// The open launcher. Everything it allocates lives in `arena`.
+@(private) st: struct {
+	win:       ^shell.Window,
+	arena:     virtual.Arena,
+	views:     [dynamic]^View, // the last one is shown; [0] is the top level
+	history:   map[string]Usage,
+	images:    map[string]shell.Image,
+	enter:     bool, // Enter was pressed while loading; handled when that is done
+	mouse:     mu.Vec2,
+	next_id:   int,
 }
 
 init :: proc(o: Options) {
 	opts = o
+	if opts.font == "" do opts.font = "sans-serif"
+	if opts.font_size == 0 do opts.font_size = 14
+	if opts.width == 0 do opts.width = 640
+	if opts.rows == 0 do opts.rows = 8
+	if opts.dir == "" do opts.dir = config_dir()
 	theme = opts.theme.? or_else DEFAULT_THEME
+	base := strings.split(opts.font, ",", context.temp_allocator)[0]
+	fonts.normal = shell.font_create(opts.font, opts.font_size)
+	fonts.bold = shell.font_create(fmt.tprintf("%s:weight=bold", base), opts.font_size)
+	fonts.small = shell.font_create(opts.font, opts.font_size - 3)
 }
 
-toggle :: proc() {
-	if st.win != nil {
-		shell.window_close(st.win)
-		return
+is_open :: proc() -> bool {return st.win != nil}
+
+close :: proc() {
+	if st.win != nil do shell.window_close(st.win)
+}
+
+toggle :: proc(folder := "", query := "") -> bool {
+	if is_open() {
+		close()
+		return true
 	}
-	if len(st.programs) == 0 do scan_path()
-	st.query_len, st.selected = 0, 0
-	st.win = shell.window_open({
+	return open(folder, query)
+}
+
+// Opens at the top level, or inside a registered folder (by its directory
+// name or its title). False if there is no such folder.
+open :: proc(folder := "", query := "") -> bool {
+	if is_open() do close()
+	history_load()
+	push_root()
+	if folder != "" {
+		found := false
+		for &it in top().items do if it.kind == .Folder && (strings.equal_fold(os.base(it.path), folder) || strings.equal_fold(it.title, folder)) {
+			push_folder(it.folder)
+			found = true
+			break
+		}
+		if !found {
+			free_all_state()
+			return false
+		}
+	}
+	st.win = shell.menu_open(nil, {
 		namespace     = "oglaunch",
-		layer         = .Overlay,
-		anchor        = {.Top},
-		margin        = #partial [shell.Edge]i32{.Top = 180},
-		width         = 520,
-		height        = 52 + ROWS * 28 + 8,
 		keyboard      = .Exclusive,
-		background    = theme.bg,
-		corner_radius = 12,
-		widget_radius = 6,
+		widget_radius = 8,
 		draw          = draw,
 		key           = on_key,
 		closed        = proc(w: ^shell.Window) {
 			st.win = nil
+			free_all_state()
 			if opts.closed != nil do opts.closed()
 		},
-	})
+	}, opts.backdrop)
+	set_query(query)
+	return true
 }
 
 @(private)
-matches :: proc() -> []string {
-	q := string(st.query[:st.query_len])
-	out := make([dynamic]string, context.temp_allocator)
-	if q == "" do return out[:]
-	for p in st.programs do if strings.has_prefix(p, q) {
-		append(&out, p)
-		if len(out) == ROWS do break
-	}
-	return out[:]
+free_all_state :: proc() {
+	for v in st.views do view_free(v)
+	delete(st.views)
+	for _, img in st.images do shell.image_free(img)
+	delete(st.images)
+	delete(st.history)
+	virtual.arena_destroy(&st.arena)
+	id := st.next_id // late replies of list scripts must not match a new view
+	st = {}
+	st.next_id = id
 }
 
-@(private)
-launch :: proc(cmdline: string) {
-	if strings.trim_space(cmdline) == "" do return
-	if niri.state.connected {
-		niri.spawn("/bin/sh", "-c", cmdline) // niri parents it, not us
-	} else {
-		shell.exec_shell(cmdline)
-	}
-	shell.window_close(st.win)
-}
+// ---------------------------------------------------------------------------
+// Keys
+// ---------------------------------------------------------------------------
 
 @(private)
 on_key :: proc(w: ^shell.Window, ev: shell.Key_Event) -> bool {
 	if !ev.pressed do return false
-	ms := matches()
+	switch ev.sym {
+	case xkb.KEY_Escape, xkb.KEY_Down, xkb.KEY_Up, xkb.KEY_Page_Down, xkb.KEY_Page_Up, xkb.KEY_ISO_Left_Tab,
+	     xkb.KEY_Tab, xkb.KEY_Return, xkb.KEY_KP_Enter, xkb.KEY_BackSpace:
+	case 'n', 'j', 'p', 'k':
+		if !ev.ctrl do return false
+	case:
+		return false
+	}
+	// what was typed before this key comes first
+	if !shell.window_flush_input(w) do return true
+	v := top()
 	switch ev.sym {
 	case xkb.KEY_Escape:
-		shell.window_close(w)
-		return true
-	case xkb.KEY_Down:
-		if len(ms) > 0 do st.selected = (st.selected + 1) % len(ms)
-		return true
-	case xkb.KEY_Up:
-		if len(ms) > 0 do st.selected = (st.selected + len(ms) - 1) % len(ms)
-		return true
+		// out of the folder, or close
+		if len(st.views) > 1 do pop_view()
+		else do shell.window_close(w)
+	case xkb.KEY_Down, 'n', 'j':                  move(v, 1, true)
+	case xkb.KEY_Up, xkb.KEY_ISO_Left_Tab, 'p', 'k': move(v, -1, true)
+	case xkb.KEY_Page_Down:                       move(v, opts.rows, false)
+	case xkb.KEY_Page_Up:                         move(v, -opts.rows, false)
 	case xkb.KEY_Tab:
-		if st.selected < len(ms) {
-			st.query_len = copy(st.query[:], ms[st.selected])
-			w.ui.textbox_state.selection = {st.query_len, st.query_len}
-		}
-		return true
+		// Tab opens a folder, else moves on
+		if it := selected_item(v); it != nil && it.kind == .Folder && !v.loading do push_folder(it.folder)
+		else do move(v, 1, true)
 	case xkb.KEY_Return, xkb.KEY_KP_Enter:
-		q := string(st.query[:st.query_len])
-		launch(ms[st.selected] if st.selected < len(ms) && !strings.contains(q, " ") else q)
-		return true
+		// while a script is still working on the query, wait for its answer
+		if v.loading do st.enter = true
+		else if it := selected_item(v); it != nil do activate(v, it)
+	case xkb.KEY_BackSpace:
+		// in an empty field: go up one folder (not when held down)
+		if v.query_len > 0 || len(st.views) == 1 do return false
+		if !ev.repeat do pop_view()
 	}
-	return false
+	return true
 }
 
 @(private)
-style :: proc(ctx: ^mu.Context) {
-	ctx.style.padding = 6
-	ctx.style.colors[.TEXT]         = theme.text
-	ctx.style.colors[.BORDER]       = {}
-	ctx.style.colors[.BUTTON]       = {}
-	ctx.style.colors[.BUTTON_HOVER] = theme.hover
-	ctx.style.colors[.BUTTON_FOCUS] = theme.selected
-	ctx.style.colors[.BASE]         = theme.field
-	ctx.style.colors[.BASE_HOVER]   = theme.field
-	ctx.style.colors[.BASE_FOCUS]   = theme.field
+move :: proc(v: ^View, by: int, wrap: bool) {
+	n := row_count(v)
+	if n == 0 do return
+	s := v.selected + by
+	v.selected = (s + n) % n if wrap else clamp(s, 0, n - 1)
+	reveal(v)
 }
+
+@(private)
+reveal :: proc(v: ^View) {
+	if v.selected < v.scroll do v.scroll = v.selected
+	if v.selected >= v.scroll + opts.rows do v.scroll = v.selected - opts.rows + 1
+}
+
+// ---------------------------------------------------------------------------
+// Drawing
+// ---------------------------------------------------------------------------
+
+@(private) PAD :: 12
+@(private) ROW_H :: 46
+@(private) FIELD_H :: 42
+@(private) FOOT_H :: 26
 
 @(private)
 draw :: proc(w: ^shell.Window, ctx: ^mu.Context) {
-	style(ctx)
+	if len(st.views) == 0 do return
+	ctx.style.font = fonts.normal
+	ctx.style.colors[.TEXT] = theme.text
+	ctx.style.colors[.BASE], ctx.style.colors[.BASE_HOVER], ctx.style.colors[.BASE_FOCUS] = theme.field, theme.field, theme.field
+	ctx.style.colors[.BORDER] = {}
 
-	// the text field always has focus
-	id := mu.get_id(ctx, "query")
-	mu.set_focus(ctx, id)
-	before := st.query_len
-	mu.textbox_raw(ctx, st.query[:], &st.query_len, id, {12, 12, w.size.x - 24, 32})
-	if st.query_len != before do st.selected = 0
-	if st.query_len == 0 do shell.label(ctx, {20, 12, 300, 32}, "Run a program…", theme.dim, opt = {})
+	width := min(opts.width, w.size.x - 16)
+	height := i32(PAD + FIELD_H + 8 + opts.rows * ROW_H + FOOT_H)
+	p := shell.menu_panel(w, ctx, w.size.x / 2, max((w.size.y - height) / 3, 0), width, height, theme.bg, 14)
 
-	ms := matches()
-	for p, i in ms {
-		r := mu.Rect{12, 52 + i32(i) * 28, w.size.x - 24, 26}
-		if .LEFT in shell.button(ctx, r, p, theme.text, id = fmt.tprintf("m%d", i), active = i == st.selected) {
-			launch(p)
-			return
+	draw_field(ctx, {p.x + PAD, p.y + PAD, p.w - PAD * 2, FIELD_H})
+	v := top() // typing a prefix may have opened a folder
+
+	if st.enter && !v.loading {
+		st.enter = false
+		if it := selected_item(v); it != nil {
+			activate(v, it)
+			if st.win == nil do return // launched: closed
+			v = top()
 		}
 	}
-	if len(ms) == 0 && st.query_len > 0 {
-		shell.label(ctx, {20, 52, w.size.x - 40, 26}, "Enter runs it with /bin/sh", theme.dim, opt = {})
+
+	n := row_count(v)
+	list := mu.Rect{p.x + PAD, p.y + PAD + FIELD_H + 8, p.w - PAD * 2, i32(opts.rows) * ROW_H}
+	if shell.hovered(ctx, list) && ctx.scroll_delta.y != 0 {
+		v.scroll += 1 if ctx.scroll_delta.y > 0 else -1
 	}
+	v.scroll = clamp(v.scroll, 0, max(n - opts.rows, 0))
+	// hovering selects, but only when the mouse really moves: otherwise the
+	// row under a resting pointer would steal the selection while typing
+	moved := ctx.mouse_pos != st.mouse && st.mouse != {}
+	st.mouse = ctx.mouse_pos
+
+	for i in v.scroll ..< min(v.scroll + opts.rows, n) {
+		r := mu.Rect{list.x, list.y + i32(i - v.scroll) * ROW_H, list.w, ROW_H - 2}
+		if shell.hovered(ctx, r) {
+			if moved do v.selected = i
+			if .LEFT in ctx.mouse_pressed_bits {
+				v.selected = i
+				activate(v, row_item(v, i))
+				shell.window_redraw(w)
+				return
+			}
+		}
+		draw_row(ctx, r, row_item(v, i), i == v.selected)
+	}
+	if n == 0 {
+		msg := v.message if v.message != "" else "Working…" if v.loading else "Nothing here" if v.query_len == 0 else "No matches"
+		shell.label(ctx, {list.x, list.y, list.w, ROW_H}, shell.fit_text(msg, list.w, nil), theme.error if v.message != "" else theme.dim)
+	} else if n > opts.rows {
+		// scroll position
+		h := max(list.h * i32(opts.rows) / i32(n), 16)
+		y := list.y + i32(int(list.h - h) * v.scroll / (n - opts.rows))
+		shell.set_radius(ctx, 1.5)
+		mu.draw_rect(ctx, {p.x + p.w - 7, y, 3, h}, theme.selected)
+		shell.set_radius(ctx, -1)
+	}
+
+	foot := mu.Rect{list.x + 4, list.y + list.h, list.w - 8, FOOT_H}
+	hint := "↵ open   esc close" if len(st.views) == 1 else "↵ run   esc back"
+	shell.label(ctx, foot, hint, theme.dim, fonts.small, opt = {})
+	status := v.message if v.message != "" && n > 0 else "…" if v.loading else fmt.tprintf("%d", n) if n > 0 else ""
+	shell.label(ctx, foot, status, theme.error if v.message != "" else theme.dim, fonts.small, opt = {.ALIGN_RIGHT})
+}
+
+// The query, after the folders we are in.
+@(private)
+draw_field :: proc(ctx: ^mu.Context, r: mu.Rect) {
+	mu.draw_rect(ctx, r, theme.field)
+	v := top()
+	x := r.x + 8
+	for lv in st.views[1:] {
+		t := shell.fit_text(lv.folder.title, 160, fonts.bold)
+		tw := shell.text_width(t, fonts.bold) + 16
+		chip := mu.Rect{x, r.y + 8, tw, r.h - 16}
+		mu.draw_rect(ctx, chip, theme.accent)
+		shell.label(ctx, chip, t, theme.bg, fonts.bold)
+		x += tw + 6
+	}
+	tr := mu.Rect{x, r.y, r.x + r.w - x - 4, r.h}
+	id := mu.get_id(ctx, "query")
+	mu.set_focus(ctx, id) // the field always has the focus
+	if v.query_len == 0 {
+		hint := v.folder.description if v.folder.description != "" else "Search…"
+		shell.label(ctx, {tr.x + 6, tr.y, tr.w - 12, tr.h}, shell.fit_text(hint, tr.w - 12), theme.dim, opt = {})
+	}
+	if v.set_cursor {
+		ctx.textbox_state.id = u64(id)
+		ctx.textbox_state.selection = {v.query_len, v.query_len}
+		v.set_cursor = false
+	}
+	if .CHANGE in mu.textbox_raw(ctx, v.query[:], &v.query_len, id, tr, {.NO_FRAME}) do query_changed()
 }
 
 @(private)
-scan_path :: proc() {
-	path := os.get_env("PATH", context.temp_allocator)
-	seen := make(map[string]bool, context.temp_allocator)
-	for dir in strings.split_iterator(&path, ":") {
-		infos, err := os.read_all_directory_by_path(dir, context.temp_allocator)
-		if err != nil do continue
-		for fi in infos {
-			if fi.type == .Directory || fi.name in seen do continue
-			if .Execute_User not_in fi.mode && .Execute_Other not_in fi.mode do continue
-			seen[fi.name] = true
-			append(&st.programs, strings.clone(fi.name))
+draw_row :: proc(ctx: ^mu.Context, r: mu.Rect, it: ^Item, selected: bool) {
+	if selected do mu.draw_rect(ctx, r, theme.selected)
+	draw_icon(ctx, {r.x + 8, r.y + (r.h - 28) / 2, 28, 28}, it)
+	tx := r.x + 46
+	tw := r.w - 46 - (28 if it.kind == .Folder else 8)
+	title := shell.fit_text(it.title, tw, fonts.bold)
+	if it.subtitle != "" {
+		shell.label(ctx, {tx, r.y + 4, tw, 20}, title, theme.text, fonts.bold, opt = {})
+		shell.label(ctx, {tx, r.y + 23, tw, 16}, shell.fit_text(it.subtitle, tw, fonts.small), theme.dim, fonts.small, opt = {})
+	} else {
+		shell.label(ctx, {tx, r.y, tw, r.h}, title, theme.text, fonts.bold, opt = {})
+	}
+	if it.kind == .Folder do shell.label(ctx, {r.x + r.w - 26, r.y, 20, r.h}, "›", theme.accent, fonts.bold)
+}
+
+// An item's icon: an image (file or icon-theme name), a short text such as
+// an emoji, or the first letter of the title.
+@(private)
+draw_icon :: proc(ctx: ^mu.Context, r: mu.Rect, it: ^Item) {
+	if img := icon_image(it); img != 0 {
+		shell.image(ctx, r, img)
+		return
+	}
+	text := it.icon
+	if text == "" || strings.rune_count(text) > 3 {
+		text = "?"
+		for c in it.title {
+			text = fmt.tprint(c)
+			break
+		}
+		mu.draw_rect(ctx, r, theme.field)
+	}
+	shell.label(ctx, r, text, theme.accent, fonts.bold)
+}
+
+@(private)
+icon_image :: proc(it: ^Item) -> shell.Image {
+	name := it.icon
+	if name == "" {
+		#partial switch it.kind {
+		case .Folder:          name = "folder"
+		case .Script, .Command: name = "application-x-executable"
+		case .File:            name = "text-x-generic"
+		case .App:             name = "application-x-executable"
 		}
 	}
-	slice.sort(st.programs[:])
+	if name == "" || strings.rune_count(name) <= 3 do return 0
+	if img, ok := st.images[name]; ok do return img
+	path := shell.icon_lookup(name)
+	img := shell.image_load_symbolic(path, theme.text) if is_monochrome(path) else shell.image_load(path)
+	st.images[strings.clone(name, arena())] = img // 0 too: don't look again
+	return img
+}
+
+// One-colour icons (Adwaita's *-symbolic, breeze's actions) are dark grey and
+// meant to be recoloured; as they are, they'd vanish on a dark background.
+@(private)
+is_monochrome :: proc(path: string) -> bool {
+	if !strings.has_suffix(path, ".svg") do return false
+	if strings.has_suffix(path, "-symbolic.svg") do return true
+	svg := shell.read_file(path)
+	return strings.contains(svg, "currentColor") && strings.contains(svg, "ColorScheme-Text") &&
+	       !strings.contains(svg, "Gradient") && !strings.contains(svg, "ColorScheme-Highlight") && !strings.contains(svg, "ColorScheme-Accent")
 }

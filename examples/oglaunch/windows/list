@@ -1,0 +1,5 @@
+#!/usr/bin/env python3
+import json, subprocess
+for w in json.loads(subprocess.check_output(["niri", "msg", "--json", "windows"])):
+    print(json.dumps({"title": w["title"] or w["app_id"] or "?", "subtitle": w["app_id"] or "",
+                      "arg": str(w["id"]), "icon": w["app_id"] or ""}))

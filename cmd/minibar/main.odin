@@ -4,7 +4,7 @@
 //   - a bar on every output: niri workspaces (click, scroll), the focused
 //     window's title, a clock (click: calendar popup, right-click: date),
 //     load / memory / battery / keyboard layout
-//   - ../../launcher: `minibar msg launcher` (bind it to a key in niri)
+//   - ../../launcher: `minibar msg launcher [folder [query]]` (bind it to a key in niri)
 //   - `minibar msg calendar` opens the calendar without a click
 package minibar
 
@@ -75,7 +75,10 @@ main :: proc() {
 setup :: proc() {
 	app.tz, _ = timezone.region_load("local")
 	app.big = shell.font_create("Noto Sans:weight=bold", 15)
-	launcher.init({theme = launcher.Theme{bg = SURFACE, field = {0x1c, 0x1c, 0x2c, 0xff}, hover = HOVER, selected = ACTIVE, text = FG, dim = DIM}})
+	launcher.init({
+		font  = FONT,
+		theme = launcher.Theme{bg = SURFACE, field = {0x1c, 0x1c, 0x2c, 0xff}, selected = HOVER, text = FG, dim = DIM, accent = ACCENT, error = WARN},
+	})
 	niri.start()
 	refresh_stats()
 	shell.timer_start(time.Second, proc(t: ^shell.Timer) {shell.redraw_all()}, align = true)
@@ -110,7 +113,9 @@ output_added :: proc(o: ^shell.Output) {
 ipc :: proc(args: []string) -> string {
 	switch args[0] {
 	case "launcher":
-		launcher.toggle()
+		if !launcher.toggle(args[1] if len(args) > 1 else "", args[2] if len(args) > 2 else "") {
+			return fmt.tprintf("error: no launcher folder %q", args[1])
+		}
 		return "ok"
 	case "calendar":
 		// on the bar of the focused output (niri), else the first bar

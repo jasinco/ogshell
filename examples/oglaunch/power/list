@@ -1,0 +1,9 @@
+#!/bin/sh
+# No `run` script here: each item brings its own command in "exec".
+cat <<END
+{"title": "Lock", "icon": "system-lock-screen", "exec": "loginctl lock-session"}
+{"title": "Suspend", "icon": "system-suspend", "exec": "systemctl suspend"}
+{"title": "Log out", "icon": "system-log-out", "exec": "niri msg action quit"}
+{"title": "Reboot", "icon": "system-reboot", "exec": "systemctl reboot"}
+{"title": "Shut down", "icon": "system-shutdown", "exec": "systemctl poweroff"}
+END

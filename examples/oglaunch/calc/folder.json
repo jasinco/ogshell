@@ -1,0 +1,7 @@
+{
+	name: "Calculator",
+	description: "Type =2+2, or 5 usd to eur",
+	icon: "accessories-calculator",
+	prefix: "=",
+	live: true, // list gets the typed text as $1, and runs again as you type
+}

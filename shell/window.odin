@@ -199,6 +199,20 @@ window_redraw :: proc(w: ^Window) {
 	if w != nil do w.dirty = true
 }
 
+// Runs the draw callback now for input that is still queued (nothing is
+// rendered yet). A `key` hook sees a key before earlier typing has reached the
+// widgets; call this first if the key acts on what was typed. Returns false
+// if the window closed.
+window_flush_input :: proc(w: ^Window) -> bool {
+	if w.dead do return false
+	if w.configured && len(w.events) > 0 {
+		S.cur_scale120 = w.scale120
+		ui_frame(w)
+		w.dirty = true
+	}
+	return !w.dead
+}
+
 // Keeps the screen from blanking/locking while w is visible (idle-inhibit).
 // Returns false if the compositor doesn't support it.
 window_set_idle_inhibit :: proc(w: ^Window, on: bool) -> bool {

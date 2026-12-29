@@ -1,0 +1,1 @@
+{name: "Web search", description: "Type ? and what to look for", icon: "web-browser", prefix: "?", live: true}

@@ -225,12 +225,12 @@ run :: proc(cfg: Config) -> int {
 	if !ipc_listen() do return 1
 	catch_signals()
 	profile_start()
+	S.running = true // before setup, which may already quit()
 	if S.cfg.setup != nil do S.cfg.setup()
 
 	// Outputs' first `done` (and so output_added) arrives here.
 	wl.display_roundtrip(S.display)
 
-	S.running = true
 	loop()
 
 	if S.cfg.shutdown != nil do S.cfg.shutdown()

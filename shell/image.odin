@@ -208,7 +208,7 @@ icon_lookup :: proc(name: string, extra_dir := "") -> string {
 
 @(private)
 find_in :: proc(root, _: string, name: string) -> string {
-	SIZES :: []string{"scalable", "256x256", "128x128", "96x96", "64x64", "48x48", "32x32", "24x24", "22x22", "16x16", "512x512"}
+	SIZES :: []string{"scalable", "256x256", "128x128", "96x96", "64x64", "48x48", "32x32", "24x24", "22x22", "16x16", "512x512", "symbolic"}
 	SIZES_N :: []string{"symbolic", "scalable", "256", "128", "96", "64", "48", "32", "24", "22", "16"}
 	CTX :: []string{"apps", "status", "devices", "actions", "panel", "categories", "places", "mimetypes", "legacy"}
 	EXT :: []string{".svg", ".png"}
