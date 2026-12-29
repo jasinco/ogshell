@@ -1,4 +1,4 @@
-// ogbar — a status bar with the features of ashell, built on ./shell.
+// ogbar — a status bar with the features of ashell, built on ../../shell.
 //
 // The configuration is config.odin (defaults mirror ~/.config/ashell).
 //   bar.odin       the modules drawn in the bar
@@ -7,7 +7,7 @@
 //   settings.odin  the settings panel (audio, network, bluetooth, power, ...)
 //   overlays.odin  OSD and notification toasts
 //   extras.odin    updates, custom modules, time formatting
-//   launcher.odin  `ogbar msg launcher`
+// `ogbar msg launcher` opens ../../launcher.
 //
 // IPC, like ashell's: ogbar msg toggle-visibility | volume-up | volume-down |
 // volume-toggle-mute | microphone-up | microphone-down |
@@ -27,18 +27,19 @@ import "core:time/timezone"
 
 import mu "vendor:microui"
 
-import "shell"
-import "shell/audio"
-import "shell/bluetooth"
-import "shell/mpris"
-import "shell/network"
-import "shell/niri"
-import "shell/notifd"
-import "shell/power"
-import "shell/privacy"
-import "shell/sysinfo"
-import "shell/tray"
-import "shell/weather"
+import "../../launcher"
+import "../../shell"
+import "../../shell/audio"
+import "../../shell/bluetooth"
+import "../../shell/mpris"
+import "../../shell/network"
+import "../../shell/niri"
+import "../../shell/notifd"
+import "../../shell/power"
+import "../../shell/privacy"
+import "../../shell/sysinfo"
+import "../../shell/tray"
+import "../../shell/weather"
 
 App :: struct {
 	bars:        [dynamic]^Bar,
@@ -66,8 +67,6 @@ App :: struct {
 	tray_block:  [dynamic]regex.Regular_Expression,
 	ws_scroll:   i32,
 	notif_ok:    bool, // we are the notification daemon
-
-	launcher:    ^shell.Window,
 }
 app: App
 
@@ -147,6 +146,11 @@ setup :: proc() {
 	app.big   = shell.font_create(fmt.tprintf("%s:weight=bold", base), config.font_size + 3)
 	app.huge  = shell.font_create(config.font, config.font_size * 2.2)
 	app.small = shell.font_create(config.font, config.font_size - 2)
+
+	launcher.init({theme = launcher.Theme {
+		bg = with_alpha(theme.bg, config.menu_opacity), field = theme.neutral,
+		hover = theme.strong, selected = theme.stronger, text = theme.text, dim = theme.dim,
+	}})
 
 	for name in config.timezones {
 		tz, _ := timezone.region_load(name if name != "" else "local")
@@ -344,7 +348,7 @@ ipc :: proc(args: []string) -> string {
 			}
 		}
 	case "launcher":
-		toggle_launcher()
+		launcher.toggle()
 	case "outputs":
 		b := strings.builder_make(context.temp_allocator)
 		for o in shell.outputs() do fmt.sbprintfln(&b, "%s\t%dx%d\t%s", o.name, o.width, o.height, o.description)

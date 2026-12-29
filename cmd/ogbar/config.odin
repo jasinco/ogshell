@@ -6,8 +6,8 @@ package ogbar
 
 import mu "vendor:microui"
 
-import "shell/sysinfo"
-import "shell/weather"
+import "../../shell/sysinfo"
+import "../../shell/weather"
 
 Position :: enum {Top, Bottom}
 Outputs_Mode :: enum {All, Active, Targets}
@@ -286,7 +286,7 @@ ICON := struct {
 	windy = "\U000F059D", humidity = "\U000F058E",
 }
 
-// `odin build . -define:OGBAR_DEMO=true`: every module, with harmless
+// `odin build cmd/ogbar -define:OGBAR_DEMO=true`: every module, with harmless
 // stand-ins for the commands (to try things out).
 DEMO :: #config(OGBAR_DEMO, false)
 

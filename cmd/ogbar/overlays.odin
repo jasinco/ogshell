@@ -8,9 +8,9 @@ import "core:time"
 
 import mu "vendor:microui"
 
-import "shell"
-import "shell/audio"
-import "shell/notifd"
+import "../../shell"
+import "../../shell/audio"
+import "../../shell/notifd"
 
 // ---------------------------------------------------------------------------
 // OSD

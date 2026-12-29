@@ -10,12 +10,12 @@ import "core:strings"
 
 import mu "vendor:microui"
 
-import "shell"
-import "shell/audio"
-import "shell/bluetooth"
-import "shell/network"
-import "shell/notifd"
-import "shell/power"
+import "../../shell"
+import "../../shell/audio"
+import "../../shell/bluetooth"
+import "../../shell/network"
+import "../../shell/notifd"
+import "../../shell/power"
 
 Sub :: enum {None, Sinks, Sources, Wifi, Bluetooth, Vpn, Power}
 

@@ -10,7 +10,7 @@ import "core:text/regex"
 import "core:time"
 import "core:time/datetime"
 
-import "shell"
+import "../../shell"
 
 // ---------------------------------------------------------------------------
 // Updates

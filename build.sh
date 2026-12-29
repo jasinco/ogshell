@@ -1,9 +1,9 @@
 #!/bin/sh
-# Build ogbar. Builds the vendored ThorVG static library first if needed.
+# Build the programs in cmd/. Builds the vendored ThorVG static library first if needed.
 # Needs fcft + pixman installed (pacman -S fcft).
-#   ./build.sh          release build
-#   ./build.sh debug    debug build
-#   ./build.sh run      release build, then run
+#   ./build.sh [app...]          release build (default: all of them)
+#   ./build.sh debug [app...]    debug build
+#   ./build.sh run [app [args]]  release build of one app (default: ogbar), then run it
 set -e
 cd "$(dirname "$0")"
 
@@ -20,8 +20,21 @@ if [ ! -f build/thorvg/src/libthorvg-1.a ]; then
 	ninja -C build/thorvg
 fi
 
-case "${1:-build}" in
-	debug) odin build . -out:ogbar -debug ;;
-	run)   odin build . -out:ogbar -o:speed && exec ./ogbar ;;
-	*)     odin build . -out:ogbar -o:speed ;;
-esac
+APPS="ogbar minibar oglaunch"
+mode=release
+case "${1:-}" in debug|run) mode=$1; shift ;; esac
+flags=-o:speed
+[ "$mode" = debug ] && flags=-debug
+
+# run: just the one app, the rest of the arguments are its own
+if [ "$mode" = run ]; then
+	app=${1:-ogbar}
+	[ $# -gt 0 ] && shift
+	odin build "cmd/$app" -out:"$app" $flags
+	exec "./$app" "$@"
+fi
+
+[ $# -gt 0 ] && APPS=$*
+for app in $APPS; do
+	odin build "cmd/$app" -out:"$app" $flags
+done

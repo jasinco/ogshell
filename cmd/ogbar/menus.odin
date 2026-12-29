@@ -9,13 +9,13 @@ import "core:time"
 
 import mu "vendor:microui"
 
-import xkb "bindings/xkbcommon"
-import "shell"
-import "shell/mpris"
-import "shell/notifd"
-import "shell/sysinfo"
-import "shell/tray"
-import "shell/weather"
+import xkb "../../bindings/xkbcommon"
+import "../../shell"
+import "../../shell/mpris"
+import "../../shell/notifd"
+import "../../shell/sysinfo"
+import "../../shell/tray"
+import "../../shell/weather"
 
 Menu_Kind :: enum {None, Settings, SystemInfo, Tempo, Tray, Media, Notifications, Updates}
 

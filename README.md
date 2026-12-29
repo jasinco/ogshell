@@ -2,7 +2,15 @@
 
 A small toolkit for writing Wayland desktop shells in Odin, in the spirit of [Quickshell](https://quickshell.org): you write your shell as code, and `shell/` handles Wayland, input, rendering and the event loop. Services (audio, network, Bluetooth, power, media, tray, notifications, …) live in `shell/<name>/` packages.
 
-On this branch the program is a status bar with the features of [ashell](https://github.com/MalpenZibo/ashell) (v0.12), configured in `config.odin` with the defaults taken from `~/.config/ashell/config.toml`.
+The programs built with it are in `cmd/`:
+
+| Program | What it is |
+|---|---|
+| `cmd/ogbar` | a status bar with the features of [ashell](https://github.com/MalpenZibo/ashell) (v0.12), configured in `cmd/ogbar/config.odin` with the defaults taken from `~/.config/ashell/config.toml` |
+| `cmd/minibar` | a small example bar in one file: workspaces, window title, clock with a calendar popup, load, memory, battery |
+| `cmd/oglaunch` | the program launcher on its own |
+
+Both bars also open the launcher themselves (`msg launcher`); the shared code is in `launcher/`.
 
 Everything is drawn on the CPU:
 
@@ -22,7 +30,8 @@ Branches:
 | `cpu-render` | stb_truetype, no UI library |
 | `blend2d-microui` | Blend2D + microui |
 | `thorvg-microui` | ThorVG shapes + fcft text + microui, as the `shell/` toolkit, with a small example shell |
-| `ashell` | the same toolkit plus services, and an ashell-style bar (this one) |
+| `ashell` | the same toolkit plus services, and an ashell-style bar |
+| `organize` | `ashell` and the example shell of `thorvg-microui` side by side, with the programs in `cmd/` (this one) |
 
 After switching branches, run `git submodule update --init`, because each branch uses different submodules.
 
@@ -55,9 +64,10 @@ git clone --recursive <repo>
 ## Build & run
 
 ```sh
-./build.sh          # builds ThorVG on first run, then ogbar (release)
-./build.sh debug    # debug build
-./build.sh run      # build and run
+./build.sh                  # builds ThorVG on first run, then everything in cmd/ (release)
+./build.sh minibar          # just one program
+./build.sh debug [app...]   # debug build
+./build.sh run [app [args]] # build and run one (default: ogbar)
 ```
 
 On first run, `build.sh` builds `build/thorvg/src/libthorvg-1.a` (~800 KB) from the `deps/thorvg` submodule, pinned to tag **v1.1.4**, with these settings:
@@ -69,17 +79,17 @@ On first run, `build.sh` builds `build/thorvg/src/libthorvg-1.a` (~800 KB) from 
 - `partial=false`: no partial rendering. With it, `canvas_draw(clear = false)` still clears the bounding box of every new shape, which punched transparent holes at rounded corners when drawing in several passes.
 - `default_library=static`, `static=true`
 
-After that, plain `odin build . -out:ogbar` works too. To rebuild ThorVG (after moving the submodule to another tag, after changing the options, or when meson complains that the build directory was made by another meson version), run `rm -rf build/thorvg` and then `./build.sh`.
+After that, plain `odin build cmd/ogbar -out:ogbar` works too. To rebuild ThorVG (after moving the submodule to another tag, after changing the options, or when meson complains that the build directory was made by another meson version), run `rm -rf build/thorvg` and then `./build.sh`.
 
 fcft has no `pkg-config` entry that works on its own here: its `.pc` file requires `tllist`, a header-only library that isn't installed. The binding links `-lfcft -lpixman-1` directly, so this doesn't matter.
 
 Ctrl-C (SIGINT) kills it without cleanup. The compositor removes the surfaces when the connection closes, and the next start replaces the stale IPC socket. `ogbar msg quit` exits cleanly.
 
-## The bar
+## ogbar
 
-Everything is configured in `config.odin` (a `Config` struct literal and a `Theme`; rebuild after changing it). The defaults mirror your ashell config: the Kanso palette, CommitMonoAlt1, a solid bar at the top on every output, and the modules `Workspaces | Tempo | SystemInfo, Tray, [Privacy, Settings]`. A slot that lists several modules is drawn as one pill.
+Everything is configured in `cmd/ogbar/config.odin` (a `Config` struct literal and a `Theme`; rebuild after changing it). The defaults mirror your ashell config: the Kanso palette, CommitMonoAlt1, a solid bar at the top on every output, and the modules `Workspaces | Tempo | SystemInfo, Tray, [Privacy, Settings]`. A slot that lists several modules is drawn as one pill.
 
-To try every module at once: `odin build . -define:OGBAR_DEMO=true -out:ogbar-demo`. It uses harmless stand-in commands for updates and custom modules.
+To try every module at once: `odin build cmd/ogbar -define:OGBAR_DEMO=true -out:ogbar-demo`. It uses harmless stand-in commands for updates and custom modules.
 
 | Module | Shows | Interaction |
 |---|---|---|
@@ -139,13 +149,22 @@ binds {
 
 Run only one bar at a time in practice: ogbar and ashell side by side both reserve space, and only one of them can be the notification daemon or the tray watcher.
 
+## minibar
+
+The example shell from the `thorvg-microui` branch, for reading: all of it is in `cmd/minibar/main.odin`, colors and sizes included. `minibar msg launcher`, `minibar msg calendar` and `minibar msg outputs` work like ogbar's commands.
+
+## oglaunch
+
+Type to filter the programs in `$PATH`, Up/Down to select, Tab to complete, Enter to run, Escape to close. Without a match, Enter runs the text with `/bin/sh`. `oglaunch` opens it and exits when it closes; `oglaunch msg quit` closes it from outside. With a bar running, `ogbar msg launcher` does the same without starting a program.
+
 ## Writing a shell with `shell/`
 
 A shell is a `Config` of callbacks. Everything runs on one thread; draw procs are immediate-mode microui code that runs whenever the window redraws.
 
 ```odin
-import "shell"
-import "shell/niri"
+// cmd/myshell/main.odin
+import "../../shell"
+import "../../shell/niri"
 
 main :: proc() {
     os.exit(shell.run({
@@ -201,14 +220,17 @@ Rules of thumb:
 ## Layout
 
 ```
-main.odin                                  setup, bars, IPC, shared helpers
-config.odin                                the configuration, theme and icons
-bar.odin                                   the bar modules
-menus.odin                                 the menus
-settings.odin                              the settings panel
-overlays.odin                              OSD and toasts
-extras.odin                                updates, custom modules, strftime
-launcher.odin                              the launcher
+cmd/ogbar/                                 the ashell-style bar
+  main.odin                                setup, bars, IPC, shared helpers
+  config.odin                              the configuration, theme and icons
+  bar.odin                                 the bar modules
+  menus.odin                               the menus
+  settings.odin                            the settings panel
+  overlays.odin                            OSD and toasts
+  extras.odin                              updates, custom modules, strftime
+cmd/minibar/main.odin                      the small example bar
+cmd/oglaunch/main.odin                     the launcher as a program
+launcher/launcher.odin                     the launcher itself, shared by all three
 shell/                                     the toolkit (package shell)
   shell.odin                               Config, run, event loop, registry, fd watches
   output.odin                              wl_output tracking
@@ -232,7 +254,7 @@ shell/notifd/notifd.odin                   notification daemon
 shell/sysinfo/sysinfo.odin                 CPU, memory, disks, temperature, network rates (/proc, /sys)
 shell/privacy/privacy.odin                 camera in use (/proc/*/fd)
 shell/weather/weather.odin                 Open-Meteo forecasts (curl)
-build.sh                                   builds ThorVG (once), then ogbar
+build.sh                                   builds ThorVG (once), then the programs in cmd/
 bindings/thorvg/thorvg.odin                HAND-WRITTEN minimal ThorVG C bindings
 bindings/fcft/fcft.odin                    HAND-WRITTEN fcft 3.x bindings
 bindings/pixman/pixman.odin                HAND-WRITTEN minimal pixman bindings
@@ -423,9 +445,9 @@ Idle CPU, same 60 s: ogbar ~0.7 %, ashell ~0.5 %. `SHELL_PROFILE=1 ./ogbar` prin
 
 ```sh
 # Odin allocations: live total every 10 s, bad frees, and the holders at exit
-odin build . -debug -define:OGBAR_TRACK=true -out:ogbar-track
+odin build cmd/ogbar -debug -define:OGBAR_TRACK=true -out:ogbar-track
 # use-after-free, overflows and leaks, including inside the C libraries
-odin build . -debug -sanitize:address -out:ogbar-asan
+odin build cmd/ogbar -debug -sanitize:address -out:ogbar-asan
 ```
 
 Run it, open and close things (`ogbar msg menu ...`), then `ogbar msg quit`. The live total should level off; about 4,000 of the allocations are the launcher's program list.
