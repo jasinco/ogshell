@@ -34,26 +34,31 @@ The first five are the same kind of simple bar; `ogbar` does much more. ThorVG's
 You need:
 
 - Odin `dev-2026-12a`; with [mise](https://mise.jdx.dev), `mise install` gets it
+- make, and clang, which Odin links with
 - libwayland-client, libxkbcommon, fcft, libsystemd (D-Bus) and libpam
-- meson, ninja and a C++ compiler, to build ThorVG
+- only without the prebuilt ThorVG, i.e. not on x86-64 or without AVX2: meson, ninja and a C++ compiler
 - a [Nerd Font](https://www.nerdfonts.com) for the icons; the default font is `CommitMonoAlt1,MartianMono Nerd Font Propo`
 - for the modules that use them: `pactl` (audio), `ip` (network addresses), `curl` (weather), NetworkManager, BlueZ, UPower, logind and power-profiles-daemon
 
 On Arch:
 
 ```sh
-sudo pacman -S wayland libxkbcommon fcft systemd-libs pam meson ninja gcc \
+sudo pacman -S wayland libxkbcommon fcft systemd-libs pam make clang \
   noto-fonts noto-fonts-cjk noto-fonts-emoji libpulse networkmanager iproute2 curl upower bluez
 ```
 
 ```sh
-git clone --recursive https://github.com/jasinco/ogshell.git
+git clone https://github.com/jasinco/ogshell.git
 cd ogshell
-./build.sh                  # everything, into this folder; the first run also builds ThorVG
-./build.sh ogbar            # just one program
-./build.sh debug [app...]   # debug build
-./build.sh run [app [args]] # build one and run it (default: ogbar)
+make                        # everything, into this folder; the first run also fetches the submodules
+make ogbar                  # just one program
+make ogbar mode=debug       # debug build
+make run app=minibar        # build one and run it (default: ogbar; args="..." for its arguments)
 ```
+
+Only programs whose sources, flags or compiler have changed are built again. `make -j4` builds them at the same time.
+
+With [just](https://just.systems), `just reload` builds ogbar and restarts it, `just install-oglock` builds and installs the [screen locker](#the-screen-locker), and `just test` runs all tests.
 
 The examples below expect the programs in your `PATH`, e.g. `ln -s $PWD/ogbar $PWD/oglaunch ~/.local/bin/`.
 
@@ -285,7 +290,7 @@ shell/       the toolkit, with one folder per service
 bindings/    hand-written bindings: ThorVG, fcft, pixman, xkbcommon, sd-bus, PAM
 protocols/   Wayland protocols and the bindings generated from them
 examples/    ogbar's config file and launcher folders
-deps/        submodules: odin-wayland, odin_delin (the config parser), thorvg
+deps/        submodules: odin-wayland, odin_delin (the config parser), thorvg; and thorvg-prebuilt
 ```
 
 ```sh
@@ -302,14 +307,15 @@ odin build cmd/ogbar -debug -sanitize:address -out:ogbar-asan
 
 - Each window has two shared-memory buffers, its own microui context and an input queue. It is drawn only when something changed; the event loop is one `poll()` and uses no CPU when idle.
 - microui's commands are split into layers, one per root container. ThorVG draws a layer's shapes, then fcft its text, so a panel covers the text below it.
-- **ThorVG must be built with `partial=false`** and used without `SMART_RENDER`. Otherwise a later pass clears the area around each new shape, or leaves old pixels behind. `build.sh` sets this up. To rebuild ThorVG, delete `build/thorvg` and run `./build.sh`.
+- **ThorVG must be built with `partial=false`** and used without `SMART_RENDER`. Otherwise a later pass clears the area around each new shape, or leaves old pixels behind. The `Makefile` sets this up.
+- **`deps/thorvg-prebuilt`** is ThorVG as a static library for x86-64 with AVX2, built from the submodule by `make thorvg-prebuilt`. Run that after moving the submodule to another commit, and commit both; until then `make` builds ThorVG itself. If the library doesn't link on an older system (it needs glibc 2.38), use `make thorvg=source`.
 - ThorVG's `ARGB8888` is premultiplied, the same as `wl_shm`'s, so it draws straight into the window's buffer.
 - Fonts are created per output scale, on first use. Glyphs belong to fcft and must not be freed; text runs must be.
 - Wayland listeners must fill every event field: libwayland crashes on a missing handler.
 
 ### Memory
 
-The launcher needs 10 to 20 MB more while it is open, mostly to decode icons. A second after a window closes, the toolkit gives freed memory back to the system (`trim_later` in `shell/shell.odin`). `build.sh` also makes Odin's scratch blocks 256 KB instead of 4 MB, because every page touched in them stays resident; a plain `odin build` doesn't. `oglock` keeps the large ones, since Odin wipes the block it keeps but not the ones it frees.
+The launcher needs 10 to 20 MB more while it is open, mostly to decode icons. A second after a window closes, the toolkit gives freed memory back to the system (`trim_later` in `shell/shell.odin`). The `Makefile` also makes Odin's scratch blocks 256 KB instead of 4 MB, because every page touched in them stays resident; a plain `odin build` doesn't. `oglock` keeps the large ones, since Odin wipes the block it keeps but not the ones it frees.
 
 ### Regenerating the protocol bindings
 

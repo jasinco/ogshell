@@ -6,7 +6,7 @@ import "core:c"
 
 when ODIN_OS == .Linux {
 	foreign import lib {
-		"../../build/thorvg/src/libthorvg-1.a",
+		"../../build/libthorvg-1.a",
 		"system:stdc++",
 		"system:m",
 	}

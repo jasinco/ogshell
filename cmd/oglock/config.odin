@@ -1,6 +1,6 @@
 package main
 
-// The configuration, as code: rebuild after changing it (./build.sh oglock).
+// The configuration, as code: rebuild after changing it (make oglock).
 
 import mu "vendor:microui"
 
