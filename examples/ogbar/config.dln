@@ -33,6 +33,7 @@ bar: {
   height: 30
   font: "CommitMonoAlt1,MartianMono Nerd Font Propo"  # fontconfig names, by preference
   font_size: 13
+  icon_theme: ""  # a folder in /usr/share/icons, "" = the usual icons
   radius: 6  # rounding of pills and buttons; menus and toasts scale with it
   spacing: 6  # between pills
   pill_padding: 4  # inside a pill, left and right

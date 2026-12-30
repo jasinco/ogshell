@@ -61,6 +61,7 @@ Config :: struct {
 	targets:          []string,
 	height:           i32,
 	font:             string,
+	icon_theme:       string, // for apps, files and the tray; "" = the usual ones
 	font_size:        f32,
 
 	left, center, right: []Slot,
@@ -154,6 +155,7 @@ config := Config {
 	outputs   = .All,
 	height    = 30,
 	font      = "CommitMonoAlt1,MartianMono Nerd Font Propo",
+	icon_theme = "",
 	font_size = 13,
 
 	left   = {{{.Workspaces, ""}}},

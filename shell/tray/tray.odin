@@ -78,6 +78,11 @@ symbolic_color := mu.Color{230, 230, 230, 255}
 set_symbolic_color :: proc(c: mu.Color) {
 	if symbolic_color == c do return
 	symbolic_color = c
+	reload_icons()
+}
+
+// Looks up the items' icons again, e.g. in another icon theme.
+reload_icons :: proc() {
 	for it in state.items do load_props(it)
 }
 

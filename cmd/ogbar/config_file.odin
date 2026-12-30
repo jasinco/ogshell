@@ -54,6 +54,7 @@ settings_list :: proc(v: ^Visit, c: ^Config, t: ^Theme) {
 		number(v,  "height",       &c.height, 16, 200)
 		setting(v, "font",         &c.font, "fontconfig names, by preference")
 		number(v,  "font_size",    &c.font_size, 6, 48)
+		or_empty(v, "icon_theme",  &c.icon_theme, `a folder in /usr/share/icons, "" = the usual icons`)
 		number(v,  "radius",       &c.radius, 0, 24, "rounding of pills and buttons; menus and toasts scale with it")
 		number(v,  "spacing",      &c.spacing, 0, 64, "between pills")
 		number(v,  "pill_padding", &c.pill_padding, 0, 64, "inside a pill, left and right")
@@ -186,6 +187,20 @@ setting :: proc(v: ^Visit, name: string, to: ^$T, notes: ..string) {
 		return
 	}
 	to^ = new_value
+}
+
+// Text that may also be "".
+or_empty :: proc(v: ^Visit, name: string, to: ^string, notes: ..string) {
+	if v.out == nil {
+		if e := delin.get(v.sections[len(v.sections) - 1].obj, name); e != nil {
+			if s, ok := e.value.(string); ok && s == "" {
+				entry(v, name) // known
+				to^ = ""
+				return
+			}
+		}
+	}
+	setting(v, name, to, ..notes)
 }
 
 number :: proc(v: ^Visit, name: string, to: ^$T, lo, hi: T, notes: ..string) where intrinsics.type_is_numeric(T) {

@@ -196,6 +196,7 @@ apply_look :: proc() {
 			text = theme.text, dim = theme.dim, accent = theme.primary, error = theme.danger,
 		},
 	})
+	if shell.set_icon_theme(config.icon_theme) do tray.reload_icons()
 	tray.set_symbolic_color(theme.text)
 	for b in app.bars {
 		b.win.background = with_alpha(theme.bg, config.bar_opacity)

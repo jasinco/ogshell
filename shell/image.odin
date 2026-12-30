@@ -182,24 +182,39 @@ image_paint :: proc(id: u32, r: mu.Rect) -> tvg.Paint {
 // Icon themes (freedesktop icon theme spec, simplified)
 // ---------------------------------------------------------------------------
 
-// Themes searched, in order, after `icon_theme`. hicolor is the fallback
-// every app installs into.
-icon_theme: string = ""
+// Searched after the chosen theme. hicolor is the fallback every app installs into.
+@(private) FALLBACK_THEMES :: []string{"Adwaita", "breeze", "Papirus", "hicolor"}
 
+@(private) icon_theme: string // ours, see set_icon_theme
 @(private) icon_cache: map[string]string
 
+// The theme that icon_lookup prefers, by its folder's name ("WhiteSur-dark");
+// "" for none. True if that is a change: icons that are already loaded stay as
+// they are, so look them up again.
+set_icon_theme :: proc(name: string) -> (changed: bool) {
+	if name == icon_theme do return false
+	delete(icon_theme)
+	icon_theme = strings.clone(name) if name != "" else ""
+	for k, v in icon_cache {
+		delete(k)
+		delete(v)
+	}
+	delete(icon_cache)
+	icon_cache = nil
+	return true
+}
+
 // Finds an icon file by name ("firefox", "audio-volume-high-symbolic").
-// extra_dir: also searched first (StatusNotifierItem IconThemePath).
-// Absolute paths are returned as they are. "" if nothing is found.
+// extra_dir: searched first (StatusNotifierItem IconThemePath).
+// Absolute paths are returned as they are. "" if nothing is found. The result
+// is valid until the theme changes.
 icon_lookup :: proc(name: string, extra_dir := "") -> string {
 	if name == "" do return ""
 	if strings.has_prefix(name, "/") do return name if os.exists(name) else ""
 	key := strings.concatenate({extra_dir, "|", name}, context.temp_allocator)
 	if p, ok := icon_cache[key]; ok do return p
 
-	found := ""
 	dirs := make([dynamic]string, context.temp_allocator)
-	if extra_dir != "" do append(&dirs, extra_dir)
 	home := os.get_env("HOME", context.temp_allocator)
 	append(&dirs, strings.concatenate({home, "/.local/share/icons"}, context.temp_allocator))
 	append(&dirs, strings.concatenate({home, "/.icons"}, context.temp_allocator))
@@ -209,25 +224,7 @@ icon_lookup :: proc(name: string, extra_dir := "") -> string {
 		append(&dirs, strings.concatenate({d, "/icons"}, context.temp_allocator))
 	}
 
-	themes := make([dynamic]string, context.temp_allocator)
-	if icon_theme != "" do append(&themes, icon_theme)
-	append(&themes, "Adwaita", "breeze", "Papirus", "hicolor")
-
-	search: for base in dirs {
-		// IconThemePath may hold icons directly, or a hicolor-style tree
-		if p := find_in(base, "", name); p != "" {
-			found = p
-			break search
-		}
-		for th in themes {
-			root := strings.concatenate({base, "/", th}, context.temp_allocator)
-			if !os.is_dir(root) do continue
-			if p := find_in(root, "", name); p != "" {
-				found = p
-				break search
-			}
-		}
-	}
+	found := icon_find(name, icon_theme, dirs[:], extra_dir)
 	if found == "" {
 		for ext in ([]string{".svg", ".png"}) {
 			p := strings.concatenate({"/usr/share/pixmaps/", name, ext}, context.temp_allocator)
@@ -243,11 +240,35 @@ icon_lookup :: proc(name: string, extra_dir := "") -> string {
 	return icon_cache[key]
 }
 
+// The search itself: extra_dir, then `theme` in all of `dirs`, and only then
+// the fallback themes. Temp-allocated.
+icon_find :: proc(name, theme: string, dirs: []string, extra_dir := "") -> string {
+	in_theme :: proc(base, theme, name: string) -> string {
+		if theme == "" do return ""
+		root := strings.concatenate({base, "/", theme}, context.temp_allocator)
+		return find_in(root, name) if os.is_dir(root) else ""
+	}
+	// may hold icons directly, or a hicolor-style tree
+	fallback :: proc(base, name: string) -> string {
+		if p := find_in(base, name); p != "" do return p
+		for th in FALLBACK_THEMES do if p := in_theme(base, th, name); p != "" do return p
+		return ""
+	}
+	if extra_dir != "" {
+		if p := find_in(extra_dir, name); p != "" do return p
+		if p := in_theme(extra_dir, theme, name); p != "" do return p
+		if p := fallback(extra_dir, name); p != "" do return p
+	}
+	for d in dirs do if p := in_theme(d, theme, name); p != "" do return p
+	for d in dirs do if p := fallback(d, name); p != "" do return p
+	return ""
+}
+
 @(private)
-find_in :: proc(root, _: string, name: string) -> string {
+find_in :: proc(root, name: string) -> string {
 	SIZES :: []string{"scalable", "256x256", "128x128", "96x96", "64x64", "48x48", "32x32", "24x24", "22x22", "16x16", "512x512", "symbolic"}
 	SIZES_N :: []string{"symbolic", "scalable", "256", "128", "96", "64", "48", "32", "24", "22", "16"}
-	CTX :: []string{"apps", "status", "devices", "actions", "panel", "categories", "places", "mimetypes", "legacy"}
+	CTX :: []string{"apps", "status", "devices", "actions", "panel", "categories", "places", "mimetypes", "mimes", "legacy"}
 	EXT :: []string{".svg", ".png"}
 	t := context.temp_allocator
 	for ext in EXT {
@@ -259,7 +280,7 @@ find_in :: proc(root, _: string, name: string) -> string {
 		p := strings.concatenate({root, "/", sz, "/", cx, "/", name, ext}, t)
 		if os.exists(p) do return p
 	}
-	// theme/context/size/name (Papirus, breeze)
+	// theme/context/size/name (Papirus, breeze, WhiteSur)
 	for cx in CTX do for sz in SIZES_N do for ext in EXT {
 		p := strings.concatenate({root, "/", cx, "/", sz, "/", name, ext}, t)
 		if os.exists(p) do return p

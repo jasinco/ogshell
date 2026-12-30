@@ -2,8 +2,12 @@ package ogbar
 
 // odin test cmd/ogbar
 
+import "core:fmt"
+import "core:os"
 import "core:strings"
 import "core:testing"
+
+import "../../shell"
 
 @(private="file")
 load :: proc(t: ^testing.T, src: string) -> (c: Config, th: Theme, problems: []string, ok: bool) {
@@ -115,4 +119,89 @@ margin_leaves_room :: proc(t: ^testing.T) {
 	c, _, problems, _ := load(t, "bar: { height: 20, pill_margin: 30 }")
 	testing.expect_value(t, c.pill_margin, 5)
 	testing.expect_value(t, len(problems), 1)
+}
+
+@(test)
+icon_theme_setting :: proc(t: ^testing.T) {
+	c, _, problems, ok := load(t, `bar: { icon_theme: "WhiteSur-dark" }`)
+	testing.expect(t, ok && len(problems) == 0)
+	testing.expect_value(t, c.icon_theme, "WhiteSur-dark")
+
+	context.allocator = context.temp_allocator
+	th := theme
+	problems, ok = config_parse(`bar.icon_theme: ""`, &c, &th) // over the one above
+	testing.expectf(t, ok && len(problems) == 0, "%v", problems)
+	testing.expect_value(t, c.icon_theme, "")
+
+	c, _, problems, _ = load(t, "bar.font: \"\"\nbar.icon_theme: 5\n")
+	testing.expect_value(t, c.font, config.font)
+	testing.expect_value(t, c.icon_theme, config.icon_theme)
+	testing.expectf(t, len(problems) == 2, "%v", problems)
+}
+
+// A folder with these (empty) files; remove it with os.remove_all.
+@(private="file")
+icon_tree :: proc(t: ^testing.T, files: ..string) -> string {
+	root, err := os.make_directory_temp("", "ogbar-icons-*", context.temp_allocator)
+	testing.expect_value(t, err, nil)
+	for f in files {
+		p := fmt.tprintf("%s/%s", root, f)
+		os.make_directory_all(p[:strings.last_index_byte(p, '/')])
+		testing.expect_value(t, os.write_entire_file(p, ""), nil)
+	}
+	return root
+}
+
+@(test)
+icon_order :: proc(t: ^testing.T) {
+	root := icon_tree(t,
+		"user/hicolor/scalable/apps/app.svg",
+		"user/hicolor/scalable/apps/other.svg",
+		"user/loose.png",
+		"system/Mine/apps/scalable/app.svg",
+		"system/Mine/apps/scalable/loose.svg",
+		"system/Mine/mimes/scalable/text-x-generic.svg",
+		"system/Adwaita/scalable/mimetypes/text-x-generic.svg",
+		"tray/hicolor/22x22/apps/app.png",
+	)
+	defer os.remove_all(root)
+	dirs := []string{fmt.tprintf("%s/user", root), fmt.tprintf("%s/system", root)}
+	tray := fmt.tprintf("%s/tray", root)
+	check :: proc(t: ^testing.T, got, root, want: string, loc := #caller_location) {
+		testing.expect_value(t, strings.trim_prefix(got, root), want, loc)
+	}
+	find :: shell.icon_find
+	// the theme wins, wherever it is; then the fallbacks
+	check(t, find("app", "Mine", dirs), root, "/system/Mine/apps/scalable/app.svg")
+	check(t, find("loose", "Mine", dirs), root, "/system/Mine/apps/scalable/loose.svg")
+	check(t, find("other", "Mine", dirs), root, "/user/hicolor/scalable/apps/other.svg")
+	check(t, find("nothing", "Mine", dirs), root, "")
+	// a tray app's own folder comes before it
+	check(t, find("app", "Mine", dirs, tray), root, "/tray/hicolor/22x22/apps/app.png")
+	check(t, find("other", "Mine", dirs, tray), root, "/user/hicolor/scalable/apps/other.svg")
+	// WhiteSur's name for mimetypes
+	check(t, find("text-x-generic", "Mine", dirs), root, "/system/Mine/mimes/scalable/text-x-generic.svg")
+	// no theme, or one that isn't there: as before
+	for theme in ([]string{"", "Missing"}) {
+		check(t, find("app", theme, dirs), root, "/user/hicolor/scalable/apps/app.svg")
+		check(t, find("loose", theme, dirs), root, "/user/loose.png")
+		check(t, find("text-x-generic", theme, dirs), root, "/system/Adwaita/scalable/mimetypes/text-x-generic.svg")
+	}
+}
+
+// The only test that uses the shell's own theme and cache: tests run in parallel.
+@(test)
+icon_theme_change :: proc(t: ^testing.T) {
+	root := icon_tree(t, "A/apps/48/app.png", "B/apps/48/app.png", "B/apps/48/only-b.png")
+	defer os.remove_all(root)
+	name := strings.clone("A")
+	testing.expect(t, shell.set_icon_theme(name))
+	delete(name) // the shell has its own copy
+	testing.expect(t, !shell.set_icon_theme("A"), "no change")
+	testing.expect_value(t, shell.icon_lookup("app", root), fmt.tprintf("%s/A/apps/48/app.png", root))
+	testing.expect_value(t, shell.icon_lookup("only-b", root), "")
+	testing.expect(t, shell.set_icon_theme("B"))
+	testing.expect_value(t, shell.icon_lookup("app", root), fmt.tprintf("%s/B/apps/48/app.png", root))
+	testing.expect_value(t, shell.icon_lookup("only-b", root), fmt.tprintf("%s/B/apps/48/only-b.png", root))
+	testing.expect(t, shell.set_icon_theme("")) // frees all, or the test reports a leak
 }
