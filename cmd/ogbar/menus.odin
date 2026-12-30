@@ -294,10 +294,11 @@ draw_calendar :: proc(c: ^Col) {
 	cols := c.w / 7
 	gx := c.x + (c.w - cols * 7) / 2
 	wr := next(c, 20)
-	for name, i in ([]string{"Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"}) {
-		shell.label(c.ctx, {gx + i32(i) * cols, wr.y, cols, wr.h}, name, theme.warning if i >= 5 else theme.dim)
+	for i in 0 ..< 7 {
+		wd := (i + int(config.week_start)) % 7
+		shell.label(c.ctx, {gx + i32(i) * cols, wr.y, cols, wr.h}, WEEKDAYS[wd][:2], theme.warning if wd == 0 || wd == 6 else theme.dim)
 	}
-	first := (day_of_week(y, m, 1) + 6) % 7
+	first := first_column(y, m, config.week_start)
 	n := days_in_month(y, m)
 	rows := (first + n + 6) / 7
 	grid := next(c, i32(rows) * 28)
@@ -370,6 +371,11 @@ atoi :: proc(s: string) -> int {
 MONTHS := [12]string{"January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"}
 WEEKDAYS := [7]string{"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"}
 WEEKDAYS_LONG := [7]string{"Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"}
+
+// The calendar column, from 0, of a month's first day.
+first_column :: proc(y, m: int, start: Weekday) -> int {
+	return (day_of_week(y, m, 1) - int(start) + 7) % 7
+}
 
 // 0 = Sunday (Sakamoto)
 day_of_week :: proc(y, m, d: int) -> int {

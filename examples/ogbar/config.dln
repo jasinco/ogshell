@@ -55,6 +55,7 @@ display: {
   # IdleInhibitor, PowerProfile, Audio, Microphone, Bluetooth, Network, Vpn, Battery, Brightness, PeripheralBattery
   settings_indicators: ["IdleInhibitor", "PowerProfile", "Audio", "Microphone", "Bluetooth", "Network", "Vpn", "Battery"]  # Settings
   clock_formats: ["%a %d %b %H:%M", "%H:%M:%S", "%Y-%m-%d %H:%M"]  # Tempo: right click for the next one; the letters are strftime's
+  week_start: "Monday"  # Tempo's calendar: Monday or Sunday
   title_mode: "Title"  # WindowTitle
   title_max_len: 150
   battery_format: "IconAndPercentage"

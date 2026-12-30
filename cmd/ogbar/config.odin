@@ -31,6 +31,7 @@ Title_Mode :: enum {Title, Class}
 Indicator :: enum {Cpu, Memory, MemorySwap, Disk, IpAddress, DownloadSpeed, UploadSpeed, Temperature}
 Settings_Indicator :: enum {IdleInhibitor, PowerProfile, Audio, Microphone, Bluetooth, Network, Vpn, Battery, Brightness, PeripheralBattery}
 Battery_Format :: enum {Icon, Percentage, IconAndPercentage, IconAndTime}
+Weekday :: enum {Sunday, Monday} // the days a week can start with; as day_of_week counts
 Media_Action :: enum {None, Menu, Prev, PlayPause, Next}
 Toast_Position :: enum {TopLeft, TopCenter, TopRight, BottomLeft, BottomCenter, BottomRight}
 
@@ -94,6 +95,7 @@ Config :: struct {
 
 	// tempo (clock + weather)
 	clock_formats:    []string, // strftime-like; right click cycles
+	week_start:       Weekday, // the calendar's first column
 	timezones:        []string, // IANA names; scroll cycles ("" = local)
 	weather_location: Maybe(weather.Location), // nil = clock only, no network
 	weather_cwa:      string, // a township in Taiwan or "auto", from CWA; used instead if set
@@ -178,6 +180,7 @@ config := Config {
 	temp_warn = 60, temp_alert = 80,
 
 	clock_formats = {"%a %d %b %H:%M", "%H:%M:%S", "%Y-%m-%d %H:%M"},
+	week_start    = .Monday,
 	timezones     = {""},
 	weather_location = nil,
 	wind_unit     = .Kmh,

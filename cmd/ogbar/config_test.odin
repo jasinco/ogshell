@@ -217,3 +217,19 @@ cwa_setting :: proc(t: ^testing.T) {
 	testing.expect_value(t, c.weather_cwa, "")
 	testing.expect(t, len(problems) == 1 && strings.contains(problems[0], "a county and a town"))
 }
+
+@(test)
+week_start :: proc(t: ^testing.T) {
+	c, _, problems, ok := load(t, `display.week_start: "Sunday"`)
+	testing.expect(t, ok && len(problems) == 0)
+	testing.expect_value(t, c.week_start, Weekday.Sunday)
+	c, _, problems, _ = load(t, `display.week_start: "Funday"`)
+	testing.expect_value(t, c.week_start, config.week_start)
+	testing.expect(t, len(problems) == 1)
+
+	// 1 Dec 2026 is a Tuesday, 1 Nov a Sunday
+	testing.expect_value(t, first_column(2026, 12, .Monday), 1)
+	testing.expect_value(t, first_column(2026, 12, .Sunday), 2)
+	testing.expect_value(t, first_column(2026, 11, .Monday), 6)
+	testing.expect_value(t, first_column(2026, 11, .Sunday), 0)
+}

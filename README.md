@@ -124,7 +124,7 @@ To try every module at once: `odin build cmd/ogbar -define:OGBAR_DEMO=true -out:
 | `KeyboardLayout` | niri's current layout (`layout_labels` renames), hidden with one layout | click/scroll switches |
 | `KeyboardSubmap` | Hyprland/MangoWC only; draws nothing on niri | — |
 | `Tray` | StatusNotifierItem icons (theme icons, pixmaps, symbolic icons recoloured), attention dot; passive items and `tray_blocklist` regexes hidden | left: menu (or activate if it has none), right: activate, middle: secondary activate |
-| `Tempo` | clock in `clock_formats` (strftime subset), optional time-zone label and weather | click: calendar (+ weather) menu, right-click cycles formats, scroll cycles `timezones` |
+| `Tempo` | clock in `clock_formats` (strftime subset), optional time-zone label and weather | click: calendar (+ weather) menu (`week_start`: `Monday` or `Sunday`), right-click cycles formats, scroll cycles `timezones` |
 | `Privacy` | microphone in use, camera open, screencast (niri), in the warning colour | — |
 | `Settings` | `settings_indicators`: idle inhibitor, power profile, volume, mic muted, Bluetooth, network, VPN, battery (`battery_format`), brightness, peripheral batteries | click: settings panel, scroll: volume |
 | `MediaPlayer` | MPRIS: play state, `artist - title` | `media_left/middle/right` (menu, prev, play/pause, next), scroll: player volume |

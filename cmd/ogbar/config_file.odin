@@ -74,6 +74,7 @@ settings_list :: proc(v: ^Visit, c: ^Config, t: ^Theme) {
 		setting(v, "indicators",             &c.indicators, "SystemInfo", enum_names(Indicator))
 		setting(v, "settings_indicators",    &c.settings_indicators, "Settings", enum_names(Settings_Indicator))
 		setting(v, "clock_formats",          &c.clock_formats, "Tempo: right click for the next one; the letters are strftime's")
+		setting(v, "week_start",             &c.week_start, "Tempo's calendar: Monday or Sunday")
 		setting(v, "title_mode",             &c.title_mode, "WindowTitle")
 		number(v,  "title_max_len",          &c.title_max_len, 5, 1000)
 		setting(v, "battery_format",         &c.battery_format)
