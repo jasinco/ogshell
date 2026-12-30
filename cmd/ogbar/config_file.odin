@@ -21,8 +21,10 @@ import mu "vendor:microui"
 
 import delin "../../deps/odin_delin"
 import "../../shell"
+import "../../shell/weather"
 
 CONFIG_NAME :: "config.dln"
+CWA_KEY_NAME :: "cwa-key"
 
 settings_list :: proc(v: ^Visit, c: ^Config, t: ^Theme) {
 	if section(v, "colors", `"#RRGGBB", or "#RRGGBBAA" with opacity`) {
@@ -90,6 +92,13 @@ settings_list :: proc(v: ^Visit, c: ^Config, t: ^Theme) {
 		setting(v, "toast_position",   &c.toast_position)
 		number(v,  "toast_timeout_ms", &c.toast_timeout_ms, 100, 600_000)
 		number(v,  "toast_limit",      &c.toast_limit, 1, 20)
+		section_end(v)
+	}
+	if section(v, "weather", "Shown next to the clock and in its menu, for Taiwan. Needs a free key from",
+			"https://opendata.cwa.gov.tw in the file cwa-key, next to this one.",
+			"\"auto\" follows your IP address, which ipinfo.io sees; \"auto 臺北市信義區\" shows",
+			"that town when it can't tell or you are abroad.") {
+		or_empty(v, "cwa", &c.weather_cwa, `county and town, "臺北市信義區"; or "auto"; "" = off`)
 		section_end(v)
 	}
 }
@@ -463,6 +472,10 @@ config_parse :: proc(src: string, c: ^Config, t: ^Theme) -> (problems: []string,
 		append(&v.problems, fmt.tprintf("%s: bar.pill_margin can be at most %d in a bar %d high", CONFIG_NAME, room, c.height))
 		c.pill_margin = room
 	}
+	if _, _, place_ok := weather.cwa_setting(c.weather_cwa); c.weather_cwa != "" && !place_ok {
+		append(&v.problems, fmt.tprintf("%s: weather.cwa must be a county and a town, like \"臺北市信義區\", or \"auto\"", CONFIG_NAME))
+		c.weather_cwa = ""
+	}
 	return v.problems[:], true
 }
 
@@ -525,6 +538,10 @@ config_dir_init :: proc() {
 	file.dir = strings.concatenate({base, "/ogbar"})
 }
 
+cwa_key_file :: proc() -> string {
+	return strings.concatenate({file.dir, "/" + CWA_KEY_NAME}, context.temp_allocator)
+}
+
 // Reads the file and makes it the current config. Before the shell runs, that
 // is all; `apply`, if set, puts the change on screen while the previous config
 // is still there.
@@ -566,6 +583,12 @@ config_load :: proc(apply: proc(old: Config) = nil) -> (problems: []string) {
 	if old_arena != nil {
 		virtual.arena_destroy(old_arena)
 		free(old_arena)
+	}
+	if config.weather_cwa != "" && weather.cwa_key(cwa_key_file()) == "" {
+		more := make([dynamic]string, context.temp_allocator)
+		append(&more, ..problems)
+		append(&more, fmt.tprintf("weather.cwa needs a key from https://opendata.cwa.gov.tw in %s", cwa_key_file()))
+		problems = more[:]
 	}
 	return report(problems)
 }
@@ -632,7 +655,7 @@ on_events :: proc(w: ^shell.Watch, rev: linux.Fd_Poll_Events) {
 			case .Q_OVERFLOW in ev.mask: changed = true
 			case ev.wd == file.dir_wd:
 				if .DELETE_SELF in ev.mask || .MOVE_SELF in ev.mask do moved = true
-				else if name == CONFIG_NAME do changed = true
+				else if name == CONFIG_NAME || name == CWA_KEY_NAME do changed = true
 			case ev.wd == file.parent_wd:
 				if name == "ogbar" do moved = true
 			}

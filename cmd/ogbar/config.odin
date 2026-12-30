@@ -96,6 +96,7 @@ Config :: struct {
 	clock_formats:    []string, // strftime-like; right click cycles
 	timezones:        []string, // IANA names; scroll cycles ("" = local)
 	weather_location: Maybe(weather.Location), // nil = clock only, no network
+	weather_cwa:      string, // a township in Taiwan or "auto", from CWA; used instead if set
 	wind_unit:        weather.Wind_Unit,
 
 	// tray

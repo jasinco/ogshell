@@ -207,7 +207,7 @@ apply_look :: proc() {
 // Starts what the configured modules need and is not running yet. A service
 // whose module is gone keeps running until ogbar restarts.
 start_services :: proc() {
-	Service :: enum {Sysinfo, Panel, Bluetooth, Privacy, Tray, Media, Notifications, Weather, Updates}
+	Service :: enum {Sysinfo, Panel, Bluetooth, Privacy, Tray, Media, Notifications, Updates}
 	@(static) started: bit_set[Service]
 	need :: proc(s: Service, wanted: bool) -> bool {
 		if !wanted || s in started do return false
@@ -220,7 +220,7 @@ start_services :: proc() {
 	panel := uses(.Settings) || uses(.Privacy)
 	if need(.Panel, panel) {
 		audio.start()
-		network.start()
+		network.start(network_changed)
 		power.start()
 	}
 	if need(.Bluetooth, panel && uses_indicator(.Bluetooth)) do bluetooth.start()
@@ -231,10 +231,43 @@ start_services :: proc() {
 		app.notif_ok = notifd.start(on_notification)
 		if !app.notif_ok do fmt.eprintln("ogbar: another notification daemon is running; Notifications only shows that")
 	}
-	if loc, ok := config.weather_location.?; need(.Weather, ok && uses(.Tempo)) {
-		weather.start(loc, .Fahrenheit if config.fahrenheit else .Celsius, config.wind_unit)
-	}
 	if need(.Updates, uses(.Updates)) do updates_start()
+	start_weather()
+}
+
+// Tells the weather about a new connection, but not about every signal strength.
+network_changed :: proc() {
+	@(static) last: string
+	shell.redraw_all()
+	n := &network.state
+	if n.connecting do return
+	b := strings.builder_make(context.temp_allocator)
+	fmt.sbprint(&b, n.wifi_ssid, n.wired)
+	for v in n.vpns do if v.active do fmt.sbprint(&b, " vpn", v.name)
+	now := strings.to_string(b)
+	if now == last do return
+	first := last == ""
+	delete(last)
+	last = strings.clone(now)
+	if !first do weather.relocate()
+}
+
+// Unlike the others, this follows every change of its settings.
+start_weather :: proc() {
+	@(static) running: string // what for
+	loc, has_loc := config.weather_location.?
+	unit: weather.Unit = .Fahrenheit if config.fahrenheit else .Celsius
+	want := ""
+	if uses(.Tempo) && (config.weather_cwa != "" || has_loc) do want = fmt.tprintf("%s %v %v", config.weather_cwa, loc, unit)
+	// a reload also tries again: the key may be there now
+	if want == running && (want == "" || weather.state.ok) do return
+	delete(running)
+	running = strings.clone(want)
+	switch {
+	case want == "":               weather.stop()
+	case config.weather_cwa != "": weather.start_cwa(config.weather_cwa, cwa_key_file(), unit, config.wind_unit)
+	case:                          weather.start(loc, unit, config.wind_unit)
+	}
 }
 
 // ---------------------------------------------------------------------------

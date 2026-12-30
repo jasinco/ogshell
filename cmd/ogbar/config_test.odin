@@ -205,3 +205,15 @@ icon_theme_change :: proc(t: ^testing.T) {
 	testing.expect_value(t, shell.icon_lookup("only-b", root), fmt.tprintf("%s/B/apps/48/only-b.png", root))
 	testing.expect(t, shell.set_icon_theme("")) // frees all, or the test reports a leak
 }
+
+@(test)
+cwa_setting :: proc(t: ^testing.T) {
+	c, _, problems, ok := load(t, `weather.cwa: "台北市信義區"`)
+	testing.expect(t, ok && len(problems) == 0)
+	testing.expect_value(t, c.weather_cwa, "台北市信義區")
+	c, _, problems, ok = load(t, `weather.cwa: "auto 臺北市信義區"`)
+	testing.expect(t, ok && len(problems) == 0 && c.weather_cwa == "auto 臺北市信義區")
+	c, _, problems, ok = load(t, `weather.cwa: "Taipei"`)
+	testing.expect_value(t, c.weather_cwa, "")
+	testing.expect(t, len(problems) == 1 && strings.contains(problems[0], "a county and a town"))
+}

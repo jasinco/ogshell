@@ -74,3 +74,11 @@ display: {
   toast_timeout_ms: 5000
   toast_limit: 5
 }
+
+# Shown next to the clock and in its menu, for Taiwan. Needs a free key from
+# https://opendata.cwa.gov.tw in the file cwa-key, next to this one.
+# "auto" follows your IP address, which ipinfo.io sees; "auto 臺北市信義區" shows
+# that town when it can't tell or you are abroad.
+weather: {
+  cwa: ""  # county and town, "臺北市信義區"; or "auto"; "" = off
+}

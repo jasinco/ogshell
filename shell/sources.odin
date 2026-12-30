@@ -136,7 +136,7 @@ process_run :: proc(argv: []string, on_line: proc(p: ^Process, line: string) = n
 }
 
 // Runs argv and hands its whole stdout to cb when it exits.
-run_capture :: proc(argv: []string, cb: proc(out: string, code: int, user: rawptr), user: rawptr = nil, dir := "") -> ^Process {
+run_capture :: proc(argv: []string, cb: proc(out: string, code: int, user: rawptr), user: rawptr = nil, dir := "", stdin: []u8 = nil) -> ^Process {
 	Capture :: struct {
 		buf:  [dynamic]u8,
 		cb:   proc(out: string, code: int, user: rawptr),
@@ -153,7 +153,7 @@ run_capture :: proc(argv: []string, cb: proc(out: string, code: int, user: rawpt
 		cap.cb(string(cap.buf[:]), code, cap.user)
 		delete(cap.buf)
 		free(cap)
-	}, cap, dir)
+	}, cap, dir, stdin)
 	if p == nil {
 		cb("", -1, user)
 		free(cap)

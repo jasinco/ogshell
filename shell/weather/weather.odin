@@ -1,5 +1,6 @@
-// weather — current conditions and forecast from Open-Meteo (no API key),
-// fetched with curl every 30 minutes. Off unless start() is called.
+// weather — current conditions and forecast from Open-Meteo (no API key), or
+// for Taiwan from CWA (cwa.odin), fetched with curl every 30 minutes. Off unless
+// start() or start_cwa() is called; calling one again replaces what was before.
 //
 // Location: coordinates, a city name (Open-Meteo geocoding), or the
 // current one from IP geolocation (ip-api.com). Each of these sends a
@@ -62,15 +63,42 @@ state: State
 	unit:    Unit,
 	wind:    Wind_Unit,
 	loc:     Location,
+	timer:   ^shell.Timer,
+	gen:     int, // answers to requests from an earlier one are dropped
+
+	// CWA
+	place, key_file: string,
+	auto:            bool,   // place follows the IP address
+	fallback:        string, // and this is for when it can't
 }
 
 start :: proc(loc: Location, unit := Unit.Celsius, wind := Wind_Unit.Kmh, changed: proc() = nil) {
-	svc.changed = changed if changed != nil else shell.redraw_all
-	svc.unit, svc.wind = unit, wind
+	begin(unit, wind, changed)
+	delete(svc.loc.city)
 	svc.loc = loc
 	svc.loc.city = strings.clone(loc.city)
 	locate()
 }
+
+// No more requests, and nothing to show.
+stop :: proc() {
+	begin(svc.unit, svc.wind, svc.changed)
+	svc.changed()
+}
+
+@(private)
+begin :: proc(unit: Unit, wind: Wind_Unit, changed: proc()) {
+	svc.changed = changed if changed != nil else shell.redraw_all
+	svc.unit, svc.wind = unit, wind
+	svc.gen += 1
+	svc.auto = false
+	shell.timer_stop(svc.timer)
+	svc.timer = nil
+	state.ok = false
+}
+
+@(private) generation :: proc() -> rawptr {return rawptr(uintptr(svc.gen))}
+@(private) stale :: proc(user: rawptr) -> bool {return user != generation()}
 
 RETRY :: 2 * time.Minute // e.g. the network isn't up yet
 
@@ -80,20 +108,22 @@ locate :: proc() {
 	switch {
 	case loc.current:
 		shell.run_capture({"curl", "-fsS", "--max-filesize", "1000000", "--max-time", "10", "http://ip-api.com/json/?fields=lat,lon,city"}, proc(out: string, code: int, user: rawptr) {
+			if stale(user) do return
 			ok := false
-			defer if !ok do shell.later(RETRY, proc(_: rawptr) {locate()})
+			defer if !ok do shell.later(RETRY, proc(user: rawptr) {if !stale(user) do locate()}, user)
 			v, err := json.parse_string(out, .JSON, true, context.temp_allocator)
 			if err != nil do return
 			o, _ := v.(json.Object)
 			if o["lat"] == nil do return
 			ok = true
 			set_location(num(o["lat"]), num(o["lon"]), str(o["city"]))
-		})
+		}, generation())
 	case loc.city != "":
 		url := fmt.tprintf("https://geocoding-api.open-meteo.com/v1/search?count=1&name=%s", percent_encode(loc.city))
 		shell.run_capture({"curl", "-fsS", "--max-filesize", "1000000", "--max-time", "10", url}, proc(out: string, code: int, user: rawptr) {
+			if stale(user) do return
 			ok := false
-			defer if !ok do shell.later(RETRY, proc(_: rawptr) {locate()})
+			defer if !ok do shell.later(RETRY, proc(user: rawptr) {if !stale(user) do locate()}, user)
 			v, err := json.parse_string(out, .JSON, true, context.temp_allocator)
 			if err != nil do return
 			o, _ := v.(json.Object)
@@ -102,7 +132,7 @@ locate :: proc() {
 			r, _ := res[0].(json.Object)
 			ok = true
 			set_location(num(r["latitude"]), num(r["longitude"]), str(r["name"]))
-		})
+		}, generation())
 	case:
 		set_location(loc.lat, loc.lon, "")
 	}
@@ -148,7 +178,7 @@ set_location :: proc(lat, lon: f64, city: string) {
 	delete(state.city)
 	state.city = strings.clone(city)
 	fetch()
-	shell.timer_start(30 * time.Minute, proc(t: ^shell.Timer) {fetch()})
+	svc.timer = shell.timer_start(30 * time.Minute, proc(t: ^shell.Timer) {fetch()})
 }
 
 @(private)
@@ -162,8 +192,9 @@ fetch :: proc() {
 		svc.lat, svc.lon, "fahrenheit" if svc.unit == .Fahrenheit else "celsius",
 		wind_param())
 	shell.run_capture({"curl", "-fsS", "--max-filesize", "1000000", "--max-time", "15", url}, proc(out: string, code: int, user: rawptr) {
+		if stale(user) do return
 		if code != 0 { // keep the last good reading
-			shell.later(RETRY, proc(_: rawptr) {fetch()})
+			shell.later(RETRY, proc(user: rawptr) {if !stale(user) do fetch()}, user)
 			return
 		}
 		v, err := json.parse_string(out, .JSON, true, context.temp_allocator)
@@ -211,7 +242,7 @@ fetch :: proc() {
 		state.ok = true
 		state.updated = time.now()
 		svc.changed()
-	})
+	}, generation())
 }
 
 @(private) str :: proc(v: json.Value) -> string {s, _ := v.(json.String); return s}
