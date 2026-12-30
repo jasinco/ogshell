@@ -4,6 +4,7 @@ package weather
 //
 // The answer below is made up after CWA's documentation of F-D0047 (2024-12-10).
 
+import "core:encoding/json"
 import "core:testing"
 import "core:time"
 
@@ -32,6 +33,10 @@ ANSWER :: `{"success":"true","records":{"Locations":[
  {"ElementName":"體感溫度","Time":[{"DataTime":"2026-12-29T23:00:00+08:00","ElementValue":[{"ApparentTemperature":"13"}]}]},
  {"ElementName":"相對濕度","Time":[{"DataTime":"2026-12-29T23:00:00+08:00","ElementValue":[{"RelativeHumidity":"88"}]}]},
  {"ElementName":"風速","Time":[{"DataTime":"2026-12-29T21:00:00+08:00","ElementValue":[{"WindSpeed":">= 5","BeaufortScale":"3"}]}]},
+ {"ElementName":"3小時降雨機率","Time":[
+  {"StartTime":"2026-12-29T21:00:00+08:00","EndTime":"2026-12-30T00:00:00+08:00","ElementValue":[{"ProbabilityOfPrecipitation":"70"}]},
+  {"StartTime":"2026-12-30T00:00:00+08:00","EndTime":"2026-12-30T03:00:00+08:00","ElementValue":[{"ProbabilityOfPrecipitation":"0"}]},
+  {"StartTime":"2026-12-30T03:00:00+08:00","EndTime":"2026-12-30T06:00:00+08:00","ElementValue":[{"ProbabilityOfPrecipitation":"-"}]}]},
  {"ElementName":"風向","Time":[{"DataTime":"2026-12-29T21:00:00+08:00","ElementValue":[{"WindDirection":"東北風"}]}]},
  {"ElementName":"天氣現象","Time":[
   {"StartTime":"2026-12-29T21:00:00+08:00","EndTime":"2026-12-30T00:00:00+08:00","ElementValue":[{"Weather":"短暫雨","WeatherCode":"08"}]},
@@ -42,6 +47,10 @@ ANSWER :: `{"success":"true","records":{"Locations":[
   {"StartTime":"2026-12-29T18:00:00+08:00","EndTime":"2026-12-30T06:00:00+08:00","ElementValue":[{"MaxTemperature":"18"}]},
   {"StartTime":"2026-12-30T06:00:00+08:00","EndTime":"2026-12-30T18:00:00+08:00","ElementValue":[{"MaxTemperature":"21"}]},
   {"StartTime":"2026-12-30T18:00:00+08:00","EndTime":"2026-12-31T06:00:00+08:00","ElementValue":[{"MaxTemperature":"19"}]}]},
+ {"ElementName":"12小時降雨機率","Time":[
+  {"StartTime":"2026-12-29T18:00:00+08:00","EndTime":"2026-12-30T06:00:00+08:00","ElementValue":[{"ProbabilityOfPrecipitation":"60"}]},
+  {"StartTime":"2026-12-30T06:00:00+08:00","EndTime":"2026-12-30T18:00:00+08:00","ElementValue":[{"ProbabilityOfPrecipitation":"20"}]},
+  {"StartTime":"2026-12-30T18:00:00+08:00","EndTime":"2026-12-31T06:00:00+08:00","ElementValue":[{"ProbabilityOfPrecipitation":"-"}]}]},
  {"ElementName":"最低溫度","Time":[
   {"StartTime":"2026-12-29T18:00:00+08:00","EndTime":"2026-12-30T06:00:00+08:00","ElementValue":[{"MinTemperature":"14"}]},
   {"StartTime":"2026-12-30T06:00:00+08:00","EndTime":"2026-12-30T18:00:00+08:00","ElementValue":[{"MinTemperature":"15"}]},
@@ -69,14 +78,15 @@ answers :: proc(t: ^testing.T) {
 	testing.expect(t, !c.is_day)
 
 	testing.expect_value(t, len(state.hourly), 24)
-	testing.expect_value(t, state.hourly[0], Hour{"2026-12-29T23:00", 16, 80})
-	testing.expect_value(t, state.hourly[3], Hour{"2026-12-30T02:00", 15, 3}) // the last one before it
+	testing.expect_value(t, state.hourly[0], Hour{"2026-12-29T23:00", 16, 80, 70})
+	testing.expect_value(t, state.hourly[3], Hour{"2026-12-30T02:00", 15, 3, 0}) // the last one before it
 	testing.expect_value(t, state.hourly[4].temp, 14)
+	testing.expect_value(t, state.hourly[4].rain, -1) // not known
 
 	testing.expect_value(t, len(state.daily), 2)
 	a, b := state.daily[0], state.daily[1]
-	testing.expect(t, a.date == "2026-12-29" && a.t_min == 14 && a.t_max == 18 && a.code == 80)
-	testing.expect(t, b.date == "2026-12-30" && b.t_min == 12 && b.t_max == 21 && b.code == 0) // the day's, not the night's
+	testing.expect(t, a.date == "2026-12-29" && a.t_min == 14 && a.t_max == 18 && a.code == 80 && a.rain == 60)
+	testing.expect(t, b.date == "2026-12-30" && b.t_min == 12 && b.t_max == 21 && b.code == 0 && b.rain == 20) // the day's, not the night's
 
 	for bad in ([]string{"", "{}", "[]", `{"records":{"Locations":[]}}`, `{"records":{"Locations":[{"Location":[]}]}}`, "<html>"}) {
 		testing.expect(t, !cwa_read(bad, now), bad)
@@ -96,6 +106,8 @@ values :: proc(t: ^testing.T) {
 		want := [?]f32{0, 90, 135, 180, 225, 270, 315}
 		testing.expect_value(t, wind_degrees(s), want[i])
 	}
+	testing.expect_value(t, chance(json.Float(35)), 35)
+	for none in ([]json.Value{nil, json.Null{}, json.String("-"), json.String("")}) do testing.expect_value(t, chance(none), -1)
 	for code in 1 ..= 42 do testing.expect(t, code == 40 || describe(wmo_code(code)) != "Unknown")
 }
 

@@ -260,6 +260,11 @@ cwa_read :: proc(text: string, now: time.Time) -> bool {
 		return number(best.values[field])
 	}
 	or_zero :: proc(v: f32, ok: bool) -> f32 {return v if ok else 0}
+	rain :: proc(list: []Series, at: string) -> f32 {
+		out: f32 = -1
+		for s in list do if s.at <= at do out = chance(s.values["ProbabilityOfPrecipitation"])
+		return out
+	}
 	degrees :: proc(c: f32) -> f32 {return c * 9 / 5 + 32 if svc.unit == .Fahrenheit else c}
 
 	temp, temp_ok := value(near["溫度"], hour, "Temperature")
@@ -292,6 +297,7 @@ cwa_read :: proc(text: string, now: time.Time) -> bool {
 			at   = strings.clone(at),
 			temp = degrees(or_zero(value(near["溫度"], at, "Temperature"))),
 			code = wmo_code(int(or_zero(value(near["天氣現象"], at, "WeatherCode")))),
+			rain = rain(near["3小時降雨機率"], at),
 		})
 	}
 
@@ -301,7 +307,7 @@ cwa_read :: proc(text: string, now: time.Time) -> bool {
 	daytime := false // of the last day: its weather is from the daytime
 	add :: proc(at: string) -> ^Day {
 		if n := len(state.daily); n > 0 && state.daily[n - 1].date == at[:10] do return &state.daily[n - 1]
-		append(&state.daily, Day{date = strings.clone(at[:10]), code = -1, t_min = max(f32), t_max = min(f32)})
+		append(&state.daily, Day{date = strings.clone(at[:10]), code = -1, t_min = max(f32), t_max = min(f32), rain = -1})
 		return &state.daily[len(state.daily) - 1]
 	}
 	for s in week["最高溫度"] {
@@ -311,6 +317,7 @@ cwa_read :: proc(text: string, now: time.Time) -> bool {
 		if d.code == -1 do daytime = false
 		if t, ok := number(s.values["MaxTemperature"]); ok do d.t_max = max(d.t_max, degrees(t))
 		if t, ok := value(week["最低溫度"], s.at, "MinTemperature"); ok do d.t_min = min(d.t_min, degrees(t))
+		d.rain = max(d.rain, rain(week["12小時降雨機率"], s.at)) // known for 3 days
 		day := s.at[11:13] >= "06" && s.at[11:13] < "18"
 		if d.code == -1 || (day && !daytime) {
 			d.code = wmo_code(int(or_zero(value(week["天氣現象"], s.at, "WeatherCode"))))

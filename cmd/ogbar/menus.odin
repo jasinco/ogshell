@@ -328,7 +328,7 @@ draw_weather :: proc(c: ^Col) {
 	line(c)
 
 	// next hours, every 3rd
-	hr := next(c, 54)
+	hr := next(c, 70)
 	n := 0
 	for h, i in st.hourly {
 		if i % 3 != 0 || n == 6 do continue
@@ -338,6 +338,7 @@ draw_weather :: proc(c: ^Col) {
 		shell.label(c.ctx, {cell.x, cell.y, cell.w, 16}, hh, theme.dim, app.small)
 		shell.label(c.ctx, {cell.x, cell.y + 16, cell.w, 20}, weather_icon(h.code), theme.text)
 		shell.label(c.ctx, {cell.x, cell.y + 36, cell.w, 18}, fmt.tprintf("%.0f°", h.temp), theme.text, app.small)
+		rain_label(c, {cell.x, cell.y + 53, cell.w, 16}, h.rain)
 		n += 1
 	}
 	line(c)
@@ -346,8 +347,15 @@ draw_weather :: proc(c: ^Col) {
 		name := "Today" if i == 0 else weekday_of(d.date)
 		shell.label(c.ctx, {r.x, r.y, 80, r.h}, name, theme.text, opt = {})
 		shell.label(c.ctx, {r.x + 80, r.y, 24, r.h}, weather_icon(d.code), theme.text)
+		rain_label(c, {r.x + 108, r.y, 48, r.h}, d.rain)
 		shell.label(c.ctx, r, fmt.tprintf("%.0f° / %.0f°", d.t_min, d.t_max), theme.dim, opt = {.ALIGN_RIGHT})
 	}
+}
+
+// The chance of rain; nothing if it isn't known.
+rain_label :: proc(c: ^Col, r: mu.Rect, percent: f32) {
+	if percent < 0 do return
+	shell.label(c.ctx, r, fmt.tprintf("%.0f%%", percent), theme.primary if percent >= 30 else theme.dim, app.small)
 }
 
 compass :: proc(deg: f32) -> string {

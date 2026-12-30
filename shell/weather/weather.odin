@@ -31,6 +31,7 @@ Hour :: struct {
 	at:   string, // "2026-12-29T15:00"
 	temp: f32,
 	code: int,
+	rain: f32, // the chance in %, -1 = not known
 }
 
 Day :: struct {
@@ -40,6 +41,7 @@ Day :: struct {
 	wind_max:      f32,
 	wind_dir:      f32,
 	humidity_mean: f32,
+	rain:          f32, // the highest chance in %, -1 = not known
 }
 
 State :: struct {
@@ -186,8 +188,8 @@ fetch :: proc() {
 	url := fmt.tprintf(
 		"https://api.open-meteo.com/v1/forecast?latitude=%.4f&longitude=%.4f&timezone=auto&forecast_days=7" +
 		"&current=temperature_2m,apparent_temperature,relative_humidity_2m,weather_code,wind_speed_10m,wind_direction_10m,is_day" +
-		"&hourly=temperature_2m,weather_code" +
-		"&daily=weather_code,temperature_2m_max,temperature_2m_min,wind_speed_10m_max,wind_direction_10m_dominant,relative_humidity_2m_mean" +
+		"&hourly=temperature_2m,weather_code,precipitation_probability" +
+		"&daily=weather_code,temperature_2m_max,temperature_2m_min,wind_speed_10m_max,wind_direction_10m_dominant,relative_humidity_2m_mean,precipitation_probability_max" +
 		"&temperature_unit=%s&wind_speed_unit=%s",
 		svc.lat, svc.lon, "fahrenheit" if svc.unit == .Fahrenheit else "celsius",
 		wind_param())
@@ -216,17 +218,19 @@ fetch :: proc() {
 		times, _ := hr["time"].(json.Array)
 		temps, _ := hr["temperature_2m"].(json.Array)
 		codes, _ := hr["weather_code"].(json.Array)
+		rains, _ := hr["precipitation_probability"].(json.Array)
 		for t, i in times {
 			ts := str(t)
 			if len(now_hour) >= 13 && ts < now_hour[:13] do continue
 			if len(state.hourly) == 24 || i >= len(temps) || i >= len(codes) do break
-			append(&state.hourly, Hour{at = strings.clone(ts), temp = f32(num(temps[i])), code = int(num(codes[i]))})
+			append(&state.hourly, Hour{at = strings.clone(ts), temp = f32(num(temps[i])), code = int(num(codes[i])), rain = chance(rains[i] if i < len(rains) else nil)})
 		}
 
 		for d in state.daily do delete(d.date)
 		clear(&state.daily)
 		dl, _ := o["daily"].(json.Object)
 		days, _ := dl["time"].(json.Array)
+		day_rains, _ := dl["precipitation_probability_max"].(json.Array)
 		for t, i in days {
 			at :: proc(o: json.Object, k: string, i: int) -> f64 {
 				a, _ := o[k].(json.Array)
@@ -237,6 +241,7 @@ fetch :: proc() {
 				t_min = f32(at(dl, "temperature_2m_min", i)), t_max = f32(at(dl, "temperature_2m_max", i)),
 				wind_max = f32(at(dl, "wind_speed_10m_max", i)), wind_dir = f32(at(dl, "wind_direction_10m_dominant", i)),
 				humidity_mean = f32(at(dl, "relative_humidity_2m_mean", i)),
+				rain = chance(day_rains[i] if i < len(day_rains) else nil),
 			})
 		}
 		state.ok = true
@@ -278,4 +283,12 @@ wind_param :: proc() -> string {
 	case .Kmh: return "kmh"
 	}
 	return "kmh"
+}
+
+// A percentage; -1 if there is none, which is null, "-" or nothing at all.
+@(private)
+chance :: proc(v: json.Value) -> f32 {
+	if _, null := v.(json.Null); null do return -1
+	n, ok := number(v)
+	return clamp(n, 0, 100) if ok else -1
 }
