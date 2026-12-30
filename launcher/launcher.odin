@@ -41,6 +41,7 @@ Options :: struct {
 	theme:     Maybe(Theme),
 	width:     i32,      // default 640
 	rows:      int,      // default 8
+	scroll_margin: int,  // rows kept in view above and below the selected one, like nvim's scrolloff; default 2, -1 = none
 	backdrop:  u8,       // 0..255 dim behind the launcher
 	dir:       string,   // default $OGLAUNCH_DIR, else $XDG_CONFIG_HOME/oglaunch
 	terminal:  []string, // command that runs a program in a terminal, e.g. {"kitty", "-e"}; default: found
@@ -84,6 +85,7 @@ init :: proc(o: Options) {
 	if opts.font_size == 0 do opts.font_size = 14
 	if opts.width == 0 do opts.width = 640
 	if opts.rows == 0 do opts.rows = 8
+	if opts.scroll_margin == 0 do opts.scroll_margin = 2
 	if opts.key_debounce == 0 do opts.key_debounce = 40
 	if opts.key_repeat == 0 do opts.key_repeat = 80
 	if opts.key_repeat_delay == 0 do opts.key_repeat_delay = 250
@@ -217,8 +219,28 @@ move :: proc(v: ^View, by: int, wrap: bool) {
 
 @(private)
 reveal :: proc(v: ^View) {
-	if v.selected < v.scroll do v.scroll = v.selected
-	if v.selected >= v.scroll + opts.rows do v.scroll = v.selected - opts.rows + 1
+	v.scroll = scroll_for(v.scroll, v.selected, row_count(v), opts.rows, margin())
+}
+
+// Never so large that no row is left between the two.
+@(private)
+margin :: proc() -> int {return clamp(opts.scroll_margin, 0, (opts.rows - 1) / 2)}
+
+// The first row to show so that `selected` has `margin` rows on both sides,
+// moving as little as possible. There are fewer only at the ends of the list.
+@(private)
+scroll_for :: proc(scroll, selected, n, rows, margin: int) -> int {
+	s := clamp(scroll, selected + margin - rows + 1, selected - margin)
+	return clamp(s, 0, max(n - rows, 0))
+}
+
+// The other way round, for the wheel: the row to select so that it stays
+// in view, with its margin, when the list has scrolled.
+@(private)
+selected_for :: proc(scroll, selected, n, rows, margin: int) -> int {
+	lo := scroll + margin if scroll > 0 else 0
+	hi := scroll + rows - 1 - margin if scroll + rows < n else n - 1
+	return clamp(selected, lo, max(lo, hi))
 }
 
 // ---------------------------------------------------------------------------
@@ -257,7 +279,8 @@ draw :: proc(w: ^shell.Window, ctx: ^mu.Context) {
 	n := row_count(v)
 	list := mu.Rect{p.x + PAD, p.y + PAD + FIELD_H + 8, p.w - PAD * 2, i32(opts.rows) * ROW_H}
 	if shell.hovered(ctx, list) && ctx.scroll_delta.y != 0 {
-		v.scroll += 1 if ctx.scroll_delta.y > 0 else -1
+		v.scroll = clamp(v.scroll + (1 if ctx.scroll_delta.y > 0 else -1), 0, max(n - opts.rows, 0))
+		if n > 0 do v.selected = selected_for(v.scroll, v.selected, n, opts.rows, margin())
 	}
 	v.scroll = clamp(v.scroll, 0, max(n - opts.rows, 0))
 	// hovering selects, but only when the mouse really moves: otherwise the

@@ -161,7 +161,7 @@ oglaunch msg quit        # stop that
 |---|---|
 | Enter | run or open |
 | Tab | open a folder, otherwise next item |
-| Up/Down, Ctrl+P/N, Ctrl+K/J, Page Up/Down | move |
+| Up/Down, Ctrl+P/N, Ctrl+K/J, Page Up/Down | move; the list scrolls two rows before the edge (`scroll_margin`) |
 | Esc | back, then close |
 | Backspace with nothing typed | back |
 

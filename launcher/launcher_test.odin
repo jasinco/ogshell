@@ -94,3 +94,29 @@ prefixes :: proc(t: ^testing.T) {
 	check(t, "", "?", "", false)
 	check(t, "中", "?", "中", false)
 }
+
+@(test)
+scrolling :: proc(t: ^testing.T) {
+	// down through 20 rows, 8 at a time, and up again
+	scroll := 0
+	for sel in 0 ..< 20 {
+		scroll = scroll_for(scroll, sel, 20, 8, 2)
+		testing.expect_value(t, sel - scroll, sel if sel <= 5 else 5 if sel <= 17 else sel - 12)
+	}
+	for sel := 19; sel >= 0; sel -= 1 {
+		scroll = scroll_for(scroll, sel, 20, 8, 2)
+		testing.expect_value(t, sel - scroll, sel - 12 if sel >= 14 else 2 if sel >= 2 else sel)
+	}
+	testing.expect_value(t, scroll_for(12, 0, 20, 8, 2), 0)  // from the last to the first
+	testing.expect_value(t, scroll_for(0, 19, 20, 8, 2), 12) // and back
+	testing.expect_value(t, scroll_for(0, 4, 5, 8, 2), 0)    // all of them fit
+	testing.expect_value(t, scroll_for(0, 7, 20, 8, 0), 0)   // no margin
+	testing.expect_value(t, scroll_for(0, 8, 20, 8, 0), 1)
+
+	testing.expect_value(t, selected_for(1, 0, 20, 8, 2), 3) // the wheel takes it along
+	testing.expect_value(t, selected_for(1, 5, 20, 8, 2), 5)
+	testing.expect_value(t, selected_for(5, 19, 20, 8, 2), 10)
+	testing.expect_value(t, selected_for(0, 0, 20, 8, 2), 0) // the ends can be reached
+	testing.expect_value(t, selected_for(12, 19, 20, 8, 2), 19)
+	testing.expect_value(t, selected_for(0, 4, 5, 8, 2), 4)
+}
